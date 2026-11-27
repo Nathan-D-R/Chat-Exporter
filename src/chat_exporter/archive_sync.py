@@ -181,7 +181,7 @@ def sync_archive(
                     write_sync_state(root, host, {
                         "format": 1, "host": host, "status": "error", "complete": False,
                         "index_pending": True, "last_sync": stamp, "message": message})
-        except (OSError, ArchiveBusy):
+        except (OSError, ArchiveBusy, ValueError):
             pass
         return SyncResult("error", message=message, seconds=time.monotonic() - started)
     result.seconds = time.monotonic() - started
@@ -226,7 +226,8 @@ def _sync_locked(
                     result.remaining += 1  # being written right now; the next run takes it
                 else:
                     result.problems.append(f"{provider}/{item.rel}: {item.status} {item.detail}".strip())
-                    result.unarchived += 1
+                    if item is unit.files[0]:  # an old companion file does not affect what is searchable
+                        result.unarchived += 1
         if changed:
             touched.append(provider)
 

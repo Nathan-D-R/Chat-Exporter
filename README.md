@@ -334,9 +334,11 @@ the archive is brought up to date:
   complete, results also scan the live stores and say so; each call carries on from
   where the last stopped. Run `chat-exporter archive sync` once to build it in one go,
   with progress on stderr.
-- A file the archive cannot hold (unreadable, or rewritten by its client instead
-  of appended to, so replacing the archived copy would lose text) is reported, and
-  while one exists the live stores are scanned too. `archive sync` lists them.
+- A session transcript the archive cannot hold (unreadable, or rewritten by its
+  client instead of appended to, so replacing the archived copy would lose text) is
+  reported, and while one exists the live stores are scanned too; `archive sync`
+  lists them. A rewritten companion file (a saved tool result, say) is reported but
+  does not make the archive incomplete, and is not hashed again until it changes.
 - The archive keeps what it has copied. A session deleted from a client stays
   archived. If a sync fails (disk full, permissions), reads fall back to the live
   stores, the response says why, and the failure is not retried until the cooldown

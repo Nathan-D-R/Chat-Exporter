@@ -584,6 +584,7 @@ class UnitResult:
 
 
 _CHANGED_WHILE_COPYING = "source changed while it was being copied"
+_CONFLICT = "archived copy is not a prefix of the live file; not overwritten"
 
 
 def _copy_verified(src: Path, dest: Path) -> tuple[str, int, int]:
@@ -686,6 +687,9 @@ def _ingest_file(
             if sqlite_file and entry and entry.get("src_sig") == sig:
                 result.status, result.sha256 = "unchanged", str(entry.get("sha256", ""))
                 return result
+            if entry and entry.get("conflict") == [st.st_size, st.st_mtime_ns]:
+                result.status, result.detail = "conflict", _CONFLICT  # settled by stat: not hashed again
+                return result
             if not sqlite_file and entry and entry.get("size") == st.st_size == dest_size \
                     and entry.get("mtime_ns") == st.st_mtime_ns:
                 result.status, result.sha256 = "unchanged", str(entry.get("sha256", ""))
@@ -702,8 +706,9 @@ def _ingest_file(
             # it only when it still starts with every archived byte; anything else
             # (shorter, or rewritten) would lose archived text.
             if not sqlite_file and (st.st_size < dest_size or _prefix_sha(src, dest_size) != sha256_file(dest)):
-                result.status = "conflict"
-                result.detail = "archived copy is not a prefix of the live file; not overwritten"
+                result.status, result.detail = "conflict", _CONFLICT
+                if entry is not None and not dry_run:
+                    entry["conflict"] = [st.st_size, st.st_mtime_ns]  # until the live file changes again
                 return result
             action = "update"
         else:

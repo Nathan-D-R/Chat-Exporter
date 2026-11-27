@@ -377,7 +377,7 @@ def search_history(
         archived = []
         archive_info.update(status="error", note=f"The archive index could not be read ({exc}); "
                             "results cover the live stores only.")
-        if include_live is not False and (host is None or host == local):
+        if include_live is not False and (host is None or host == local) and live_set != set(selected):
             response = search_discovered(
                 iter_discover(set(selected)), query, workspace=workspace, limit=limit,
                 include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
@@ -658,7 +658,7 @@ def read_session(
         rows = sorted(rows, key=lambda row: row["host"] != local)  # this machine's copy first
         for row in rows:
             origin = "live"
-            session = _fresher_live_copy(row, status.root, local)
+            session = None if include_live is False else _fresher_live_copy(row, status.root, local)
             if session is None:
                 origin = "archive"
                 try:

@@ -122,6 +122,16 @@ class DefaultArchiveTests(SyncWorkspace):
         self.assertIn("a newer message", second["content"])
         self.assertNotIn("a newer message", first["content"])
 
+    def test_include_live_false_also_means_no_live_file_for_a_read(self):
+        path = make_claude(self.claude, "proj-a", "s1", "quartz question", "granite answer", days=0)
+        os.environ[archive_sync.COOLDOWN_ENV] = str(WINDOW)
+        with mock.patch.object(search, "iter_discover", return_value=[]):
+            search.read_session("claude", "s1")
+            with path.open("a") as stream:
+                stream.write("\n" + json.dumps({"type": "user", "message": {"role": "user", "content": "newer"}}))
+            read = search.read_session("claude", "s1", include_live=False)
+        self.assertEqual(read["origin"], "archive")
+
     def test_a_damaged_index_falls_back_to_a_full_live_scan(self):
         make_claude(self.claude, "proj-a", "s1", "quartz question", "granite answer", days=0)
         self.search()
@@ -299,6 +309,30 @@ class IncrementalSyncTests(SyncWorkspace):
             read = search.read_session("claude", "s1")
         self.assertEqual(read["origin"], "live")
         self.assertIn("rewritten", read["content"])
+
+    def test_a_rewritten_companion_file_does_not_make_the_archive_incomplete_or_get_rehashed(self):
+        path = make_claude(self.claude, "proj-a", "s1", "quartz question", "answer", companion=True)
+        self.assertTrue(self.sync().complete)
+        saved = path.with_suffix("") / "tool-results" / "out.txt"
+        saved.write_text("a different, rewritten tool result")
+        result = self.sync()
+        self.assertEqual((result.complete, result.unarchived, len(result.problems)), (True, 0, 1))
+        with mock.patch.object(archive, "sha256_file", wraps=archive.sha256_file) as hashed:
+            again = self.sync()
+            self.assertEqual((again.complete, len(again.problems)), (True, 1))
+            self.assertEqual(hashed.call_count, 0)  # the conflict is settled by stat until the file changes
+        saved.write_text("changed once more, and longer than before")
+        with mock.patch.object(archive, "sha256_file", wraps=archive.sha256_file) as hashed:
+            self.sync()
+            self.assertGreater(hashed.call_count, 0)
+
+    def test_an_invalid_host_name_degrades_to_a_live_scan(self):
+        make_claude(self.claude, "proj-a", "s1", "quartz question", "answer")
+        archive.init_archive(self.default_root)
+        os.environ["CHAT_EXPORTER_HOST"] = "bad host"
+        result = archive_sync.sync_archive(cooldown=0)
+        self.assertEqual(result.status, "error")
+        self.assertIn("host", result.message)
 
     def test_a_failing_newest_session_does_not_stall_older_ones(self):
         newest = make_claude(self.claude, "proj-a", "new", "quartz newest", "answer", days=0.5)

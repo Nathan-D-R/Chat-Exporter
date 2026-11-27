@@ -201,11 +201,12 @@ def _run_sync(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     else:
         print(f"Archive {root}, host {host}: {result.copied} file(s) copied or updated, {result.indexed} "
               f"session file(s) indexed, {result.unchanged} unchanged, in {result.seconds:.1f}s.")
-        if result.remaining:
-            print(f"  {result.remaining} session(s) still to copy or index (time limit, or files in use); "
-                  "run it again to continue.")
-        elif not result.complete:
-            print(f"  {result.unarchived} file(s) could not be archived; see below.")
+        if not result.complete:
+            if result.remaining or not result.unarchived:
+                print(f"  Not finished (time limit, or files in use); {result.remaining} session(s) "
+                      "still to copy. Run it again to continue.")
+            else:
+                print(f"  {result.unarchived} session file(s) could not be archived; see below.")
         for problem in result.problems[:20]:
             print(f"  problem: {problem}")
     return 1 if result.problems else 0
