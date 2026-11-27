@@ -18,13 +18,15 @@ mcp = FastMCP(
         "Search the local history of AI coding chats captured by Copilot Chat, "
         "Copilot CLI, Claude Code, Codex, AGY, and OpenCode. Use search_chat_history "
         "first with distinctive words from the user's question, then use "
-        "read_chat_session to inspect a matching transcript. Searches read the "
-        "current local stores directly and are read-only. When an archive of older "
-        "chats is configured (CHAT_EXPORTER_ARCHIVE) and its volume is mounted, the "
-        "same calls also cover it: every result says its host and origin (\"live\" "
-        "or \"archive\"), and the response's \"archive\" entry says whether the "
-        "archive was searched or why not. If it reports unavailable, say so rather "
-        "than treating a miss as proof that nothing was ever discussed. "
+        "read_chat_session to inspect a matching transcript. The tools never change the chat stores. "
+        "They run against a local archive of the chat stores, which is kept up to date "
+        "automatically (a session from the last minute may not be in it yet; pass "
+        "include_archive=False to scan the live stores directly). Every result says its "
+        "host and origin (\"live\" or \"archive\"), and the response's \"archive\" "
+        "entry says what happened to the archive: status ok, disabled, unavailable, "
+        "no_index or error, with a note when the live stores were scanned instead. If "
+        "it reports a problem, say so rather than treating a miss as proof that nothing was "
+        "ever discussed. "
         "Results are bounded. "
         "read_chat_session returns a condensed view by default (user prompts, "
         "assistant prose, one line per subagent or background-task result); "
@@ -65,12 +67,15 @@ def search_chat_history(
     returned. Set sort_by="recent" to order matching results by recency instead
     of relevance.
 
-    When an archive is configured and mounted, its sessions are searched too
-    and every result carries host and origin ("live" or "archive"); the
-    response's "archive" entry reports status (ok, unavailable, no_index or
-    not_configured). Set host to one machine's name to restrict results to it,
-    or include_archive=False to search the live stores only. Relevance results
-    alternate between live and archive hits.
+    The archive (on by default, synced automatically at most once a minute) is
+    searched, and the live stores only when the archive is off, unavailable,
+    failed or still being built, or for stores it cannot hold (agy, opencode).
+    Every result carries host and origin ("live" or "archive"); the response's
+    "archive" entry reports status (ok, disabled, unavailable, no_index or
+    error) and a note when it fell back. Set host to one machine's name to
+    restrict results to it, or include_archive=False to scan the live stores
+    only (this also finds a session from the last minute). Relevance results
+    alternate between live and archive hits when both are searched.
     """
     return search_history(
         query,
@@ -99,12 +104,14 @@ def read_chat_session(
     from_end: bool = True,
     page: int = 0,
     host: str | None = None,
+    include_archive: bool = True,
 ) -> dict[str, Any]:
     """Read one matching chat transcript after search_chat_history identifies it.
 
-    Looks in the live stores, then in the archive when one is configured and
-    mounted (pass the host from the search result to go straight to that
-    machine's archived copy). The result's origin and host say where it came from.
+    Looks in the archive first, then in the live stores (pass the host from the
+    search result to go straight to that machine's archived copy). The result's
+    origin and host say where it came from. Set include_archive=False to read
+    the live stores only.
 
     detail picks how much to show. "condensed" (default): user prompts and
     assistant prose plus one line per subagent or background-task result.
@@ -142,6 +149,7 @@ def read_chat_session(
         from_end=from_end,
         page=page,
         host=host,
+        include_archive=include_archive,
     )
 
 

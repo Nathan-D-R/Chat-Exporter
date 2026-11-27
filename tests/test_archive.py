@@ -265,6 +265,8 @@ class MergedSearchTests(Workspace):
         self.addCleanup(patcher.stop)
 
     def run_search(self, query="ledger", live=(), **kwargs):
+        kwargs.setdefault("sync", False)
+        kwargs.setdefault("include_live", True)
         with mock.patch.object(search, "iter_discover", return_value=list(live)):
             return search.search_history(query, **kwargs)
 
@@ -300,9 +302,10 @@ class MergedSearchTests(Workspace):
         empty.mkdir()
         self.assertEqual(archive.archive_status(empty).state, "unavailable")
 
-    def test_not_configured_and_no_index(self):
-        del os.environ[archive.ARCHIVE_ENV]
-        self.assertEqual(self.run_search(live=[])["archive"], {"status": "not_configured", "configured": False})
+    def test_disabled_and_no_index(self):
+        os.environ[archive.ARCHIVE_ENV] = "off"
+        info = self.run_search(live=[])["archive"]
+        self.assertEqual((info["status"], info["configured"]), ("disabled", False))
         bare = Path(self._tmp.name) / "bare"
         (bare / "raw").mkdir(parents=True)
         self.assertEqual(archive.archive_status(bare).state, "no_index")
@@ -330,9 +333,11 @@ class MergedSearchTests(Workspace):
                 search.read_session("claude", "arch1", host="nowhere")
         live = [_live_item("dup1", "Live copy", "live words here")]
         with mock.patch.object(search, "iter_discover", return_value=live):
-            result = search.read_session("claude", "dup1")
-        self.assertEqual(result["origin"], "live")
-        self.assertIn("live words here", result["content"])
+            result = search.read_session("claude", "dup1", sync=False)
+            self.assertEqual((result["origin"], result["host"]), ("archive", "here"))  # this machine's copy first
+            result = search.read_session("claude", "dup1", include_archive=False)
+            self.assertEqual(result["origin"], "live")
+            self.assertIn("live words here", result["content"])
 
     def test_read_with_unmounted_archive_explains(self):
         os.environ[archive.ARCHIVE_ENV] = str(Path(self._tmp.name) / "not-mounted")
@@ -599,10 +604,15 @@ class CliTests(Workspace):
         self.assertFalse((self.claude / "proj-a" / "s1.jsonl").exists())
         self.assertTrue((self.claude / "proj-a" / "s2.jsonl").exists())
 
-    def test_unavailable_archive_is_an_error_not_an_empty_result(self):
-        code, _, err = self.run_cli("search", "--archive", str(self.arch / "missing"), "anything")
-        self.assertEqual(code, 1)
-        self.assertIn("not available", err)
+    def test_unavailable_archive_falls_back_to_live_and_says_so(self):
+        missing = self.arch / "missing"
+        with mock.patch.object(search, "iter_discover", return_value=[_live_item("l1", "Live one", "anything")]):
+            code, out, err = self.run_cli("search", "--archive", str(missing), "--json", "anything")
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["archive"]["status"], "unavailable")
+        self.assertEqual([h["origin"] for h in result["results"]], ["live"])
+        self.assertFalse(missing.exists())  # never created at a configured location
 
     def test_main_dispatches_archive_subcommand(self):
         from chat_exporter import main as main_module

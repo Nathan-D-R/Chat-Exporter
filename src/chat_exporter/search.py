@@ -10,8 +10,16 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Iterable, Literal
 
-from .archive import ArchiveStatus, archive_status, default_host
+from .archive import (
+    BULK_PROVIDERS,
+    ArchiveStatus,
+    archive_status,
+    default_host,
+    read_sync_state,
+    resolve_archive,
+)
 from .archive_index import find_sessions, index_info, load_session, search_index
+from .archive_sync import SyncResult, sync_archive
 from .parser import ChatSession
 from .providers import PROVIDERS, DiscoveredSession, iter_discover
 from .renderer import (
@@ -277,6 +285,38 @@ def _merge_hits(
     return merged[:limit]
 
 
+def _prepare_archive(
+    archive: str | Path | None, include_archive: bool, sync: bool,
+) -> tuple[ArchiveStatus, SyncResult | None, bool]:
+    """Bring the archive up to date (unless `sync` is off) and report on it: its
+    status, what the sync did, and whether it can be trusted to hold every live
+    session. A sync that fails or is cut short leaves it incomplete, and readers
+    then scan the live stores as well."""
+    disabled = not include_archive
+    result = None
+    if not disabled and resolve_archive(archive).root is not None and sync:
+        result = sync_archive(archive)
+    status = archive_status(archive, disabled=disabled)
+    if not status.ok:
+        return status, result, False
+    if result is not None:
+        return status, result, result.complete
+    # Not syncing: read the archive as it is, trusting it unless its last sync said it was unfinished.
+    return status, None, bool(read_sync_state(status.root).get("complete", True))
+
+
+def _live_providers(selected: Iterable[str], status: ArchiveStatus, complete: bool,
+                    include_live: bool | None) -> set[str]:
+    """Which live stores to scan. By default the archive stands in for the stores it
+    copies; the database-backed ones it cannot copy are always scanned."""
+    chosen = set(selected)
+    if include_live is False:
+        return set()
+    if include_live is True or not (status.ok and complete):
+        return chosen
+    return chosen & set(BULK_PROVIDERS)
+
+
 def search_history(
     query: str = "",
     *,
@@ -289,13 +329,20 @@ def search_history(
     host: str | None = None,
     archive: str | Path | None = None,
     include_archive: bool = True,
-    include_live: bool = True,
+    include_live: bool | None = None,
+    sync: bool = True,
     since_ms: int | None = None,
     until_ms: int | None = None,
 ) -> dict[str, object]:
-    """Search the current local stores and, when an archive is configured and
-    available, the archive. Every hit carries `host` and `origin` ("live" or
-    "archive"); `archive` in the response says whether the archive was searched."""
+    """Search the archive, falling back to the live stores.
+
+    Unless the archive is switched off (`include_archive=False`, `--no-archive`
+    or CHAT_EXPORTER_ARCHIVE=off), it is first brought up to date (`sync`; see
+    archive_sync) and its index is searched. The live stores are scanned only
+    when the archive is off, unavailable or failed, or still being built, plus
+    the database-backed stores (agy, opencode) it cannot hold. `include_live`
+    True or False overrides that. Every hit carries `host` and `origin` ("live"
+    or "archive"); `archive` in the response says what happened to the archive."""
     selected = _validate_providers(providers)
     local = default_host()
     terms = _terms(query)
@@ -303,10 +350,11 @@ def search_history(
         raise ValueError("query must contain at least one searchable word")
     if sort_by not in ("relevance", "recent"):
         raise ValueError("sort_by must be 'relevance' or 'recent'")
-    status = archive_status(archive) if include_archive else ArchiveStatus("disabled")
-    if include_live and (host is None or host == local):
+    status, synced, complete = _prepare_archive(archive, include_archive, sync)
+    live_set = _live_providers(selected, status, complete, include_live) if (host is None or host == local) else set()
+    if live_set:
         response = search_discovered(
-            iter_discover(set(selected)), query, workspace=workspace, limit=limit,
+            iter_discover(live_set), query, workspace=workspace, limit=limit,
             include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
             since_ms=since_ms, until_ms=until_ms,
         )
@@ -316,6 +364,8 @@ def search_history(
     live_hits = [{**hit, "host": local, "origin": "live"} for hit in response["results"]]
     archived: list[dict[str, object]] = []
     archive_info: dict[str, object] = status.as_dict()
+    if synced is not None:
+        archive_info["sync"] = synced.as_dict()
     try:
         archived = _archive_hits(status, terms, providers, selected, workspace, host, limit,
                                  include_tool_output, recent_days, since_ms, until_ms, sort_by,
@@ -324,6 +374,14 @@ def search_history(
         archived = []
         archive_info.update(status="error", note=f"The archive index could not be read ({exc}); "
                             "results cover the live stores only.")
+        if not live_set and (host is None or host == local):
+            response = search_discovered(
+                iter_discover(set(selected)), query, workspace=workspace, limit=limit,
+                include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
+                since_ms=since_ms, until_ms=until_ms,
+            )
+            live_hits = [{**hit, "host": local, "origin": "live"} for hit in response["results"]]
+    _explain(archive_info, synced, complete, status)
     response["results"] = _merge_hits(
         live_hits, archived, _bounded(limit, DEFAULT_LIMIT, MAX_LIMIT),
         by_recency=not terms or sort_by == "recent",
@@ -332,6 +390,16 @@ def search_history(
     response["host"] = local
     response["archive"] = archive_info
     return response
+
+
+def _explain(info: dict[str, object], synced: SyncResult | None, complete: bool, status: ArchiveStatus) -> None:
+    """Say in the result why the live stores were scanned too, when the archive is not at fault."""
+    if not status.ok or info.get("note"):
+        return
+    if not complete:
+        info["note"] = (synced.message if synced is not None else "") or (
+            "The archive may be missing recent sessions; the live stores were scanned too. "
+            "Run `chat-exporter archive sync` to bring it up to date.")
 
 
 def _archive_hits(
@@ -362,7 +430,7 @@ def _archive_hits(
                                     "was not searched there; rebuild with `archive index --with-tools`.")
         response["searched_sessions"] += found["searched_sessions"]
         response["matching_sessions"] += found["matching_sessions"]
-    elif status.state not in ("not_configured", "disabled"):
+    elif status.state != "disabled":
         archive_info["note"] = status.message
     return archived
 
@@ -520,7 +588,8 @@ def read_session(
     host: str | None = None,
     archive: str | Path | None = None,
     include_archive: bool = True,
-    include_live: bool = True,
+    include_live: bool | None = None,
+    sync: bool = True,
 ) -> dict[str, object]:
     """Find one session and render a bounded, readable transcript.
 
@@ -535,10 +604,11 @@ def read_session(
     reports truncated, page and pages. Turn numbers mean the same at every
     detail level.
 
-    The live stores are searched first (unless `host` names another machine);
-    when the session is not there and an archive is configured and available,
-    it is read from the archive. The result's `origin` says which, and `host`
-    which machine it came from.
+    The archive is read first (after the sync described in `search_history`),
+    then the live stores when the session is not there, the archive is off or
+    unavailable, or the session lives in a database-backed store the archive
+    cannot hold. The result's `origin` says which, and `host` which machine it
+    came from. `host` naming another machine reads only that machine's archived copy.
     """
     _validate_providers([provider])
     if not session_id.strip():
@@ -551,24 +621,14 @@ def read_session(
         max_assistant_chars=max_assistant_chars, level=level, from_end=from_end, page=page,
     )
     local = default_host()
-    if include_live and (host is None or host == local):
-        for item in iter_discover({provider}):
-            session = item.session
-            if session is None:
-                continue
-            actual_id = session.session_id or item.path.stem
-            if actual_id != session_id:
-                continue
-            if workspace and workspace.casefold() not in session.workspace.casefold():
-                continue
-            return {**_render_read(session, **options), "origin": "live", "host": local}
-    status = archive_status(archive) if include_archive else ArchiveStatus("disabled")
-    if status.ok:
+    status, _, _ = _prepare_archive(archive, include_archive, sync)
+    index_error = ""
+    if status.ok and include_archive:
         try:
             rows = find_sessions(status.root, provider, session_id, host=host, workspace=workspace)
         except sqlite3.Error as exc:
-            raise ValueError(f"Session not found: {provider}/{session_id}. "
-                             f"The archive index could not be read ({exc}).") from exc
+            rows, index_error = [], f"The archive index could not be read ({exc})."
+        rows = sorted(rows, key=lambda row: row["host"] != local)  # this machine's copy first
         for row in rows:
             try:
                 session = load_session(status.root, row)
@@ -579,6 +639,16 @@ def read_session(
                 if len(rows) > 1:
                     result["archive_matches"] = len(rows)
                 return result
-    elif status.state not in ("not_configured", "disabled"):
-        raise ValueError(f"Session not found: {provider}/{session_id}. {status.message}")
-    raise ValueError(f"Session not found: {provider}/{session_id}")
+    if include_live is not False and (host is None or host == local):
+        for item in iter_discover({provider}):
+            session = item.session
+            if session is None:
+                continue
+            actual_id = session.session_id or item.path.stem
+            if actual_id != session_id:
+                continue
+            if workspace and workspace.casefold() not in session.workspace.casefold():
+                continue
+            return {**_render_read(session, **options), "origin": "live", "host": local}
+    detail_note = index_error or (status.message if status.state != "disabled" and not status.ok else "")
+    raise ValueError(f"Session not found: {provider}/{session_id}." + (f" {detail_note}" if detail_note else ""))

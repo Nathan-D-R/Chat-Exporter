@@ -8,10 +8,11 @@ user and assistant prose (and, if asked, tool output).
 from __future__ import annotations
 
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from .archive import (
     BULK_PROVIDERS,
@@ -136,10 +137,17 @@ def build_index(
     sources: Iterable[str] | None = None,
     rebuild: bool = False,
     with_tools: bool | None = None,
+    deadline: float | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
     """Index every session under raw/. Unchanged files are skipped; files that
     left raw/ are removed from the index. `rebuild` starts the index over, and
-    so does changing `with_tools` (whether tool output is indexed)."""
+    so does changing `with_tools` (whether tool output is indexed).
+
+    With a `deadline` (a time.monotonic() value) the newest sessions of each
+    source are indexed first and the run ends early once it passes, reporting
+    `stopped`; what was left is picked up by the next call. At least one
+    session is always indexed."""
     require_archive(root, write=False)  # never create an index in a bare or unmounted folder
     path = index_path(root)
     wanted_hosts, wanted_sources = set(hosts or ()), set(sources or ())
@@ -151,7 +159,8 @@ def build_index(
             if wanted_hosts or wanted_sources:
                 raise ValueError("a rebuild covers the whole archive; drop the host/source filters")
             path.unlink()
-    report = {"indexed": 0, "unchanged": 0, "removed": 0, "empty": 0, "errors": [], "unknown_sources": []}
+    report: dict[str, object] = {"indexed": 0, "unchanged": 0, "removed": 0, "empty": 0, "errors": [],
+                                 "unknown_sources": [], "stopped": False}
     with closing(_connect(root, create=True)) as db:
         if with_tools is None:
             with_tools = stored  # a rebuild keeps the previous choice
@@ -168,14 +177,23 @@ def build_index(
                 if src_dir.name not in PROVIDERS:
                     report["unknown_sources"].append(f"{host_dir.name}/{src_dir.name}")
                     continue
-                _index_source(db, host_dir.name, src_dir, with_tools, report)
+                if progress:
+                    progress(f"indexing {host_dir.name}/{src_dir.name}")
+                _index_source(db, host_dir.name, src_dir, with_tools, report, deadline)
                 db.commit()
+                if report["stopped"]:
+                    break
+            if report["stopped"]:
+                break
         _set_meta(db, "built_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
         db.commit()
     return report
 
 
-def _index_source(db: sqlite3.Connection, host: str, src_dir: Path, with_tools: bool, report: dict) -> None:
+def _index_source(
+    db: sqlite3.Connection, host: str, src_dir: Path, with_tools: bool, report: dict,
+    deadline: float | None = None,
+) -> None:
     source = src_dir.name
     known = {r[0]: r[1] for r in db.execute(
         "SELECT relpath, sig FROM files WHERE host = ? AND source = ?", (host, source))}
@@ -212,6 +230,7 @@ def _index_source(db: sqlite3.Connection, host: str, src_dir: Path, with_tools: 
                            (host, source, "*", sig))
                 report["indexed"] += 1
     else:
+        pending: list[tuple[int, str, str, Path]] = []
         for unit in iter_units(source, store):
             path = unit.primary[0]
             relpath = path.relative_to(src_dir).as_posix()
@@ -219,10 +238,21 @@ def _index_source(db: sqlite3.Connection, host: str, src_dir: Path, with_tools: 
             try:
                 members = [m for m, _ in unit.files]
                 stats_ = [m.stat() for m in members]
-                sig = f"{len(members)}:{sum(x.st_size for x in stats_)}:{max(x.st_mtime_ns for x in stats_)}"
-                if known.get(relpath) == sig:
-                    report["unchanged"] += 1
-                    continue
+                newest = max(x.st_mtime_ns for x in stats_)
+                sig = f"{len(members)}:{sum(x.st_size for x in stats_)}:{newest}"
+            except Exception as exc:
+                report["errors"].append(f"{host}/{source}/{relpath}: {exc}")
+                continue
+            if known.get(relpath) == sig:
+                report["unchanged"] += 1
+            else:
+                pending.append((newest, relpath, sig, path))
+        pending.sort(reverse=True)
+        for position, (_, relpath, sig, path) in enumerate(pending):
+            if deadline is not None and position and time.monotonic() > deadline:
+                report["stopped"] = True
+                return  # the rest waits for the next run; nothing is dropped from the index
+            try:
                 refresh(relpath, sig, [(parser.parse(path), path.stem)])
             except Exception as exc:
                 report["errors"].append(f"{host}/{source}/{relpath}: {exc}")

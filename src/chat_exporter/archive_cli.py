@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 from datetime import datetime, timedelta, timezone
@@ -13,17 +14,27 @@ from .archive import (
     DEFAULT_RETAIN_DAYS,
     INGEST_PROVIDERS,
     RETAIN_PROVIDERS,
+    ArchiveConfig,
     UnitResult,
-    archive_path,
-    archive_status,
     default_host,
     ingest,
+    is_archive,
+    resolve_archive,
     retain,
     verify,
+    writer_lock,
 )
 from .archive_index import build_index, stats
+from .archive_sync import sync_archive
 from .providers import PROVIDERS
 from .search import DEFAULT_LIMIT, DEFAULT_MAX_CHARS, read_session, search_history
+
+
+def _read_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--no-archive", action="store_true",
+                   help="Do not use the archive; scan the live stores only")
+    p.add_argument("--no-sync", action="store_true",
+                   help="Read the archive as it is, without bringing it up to date first")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -33,7 +44,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--archive", metavar="PATH",
-                        help=f"Archive root (default: ${ARCHIVE_ENV})")
+                        help=f"Archive root (default: ${ARCHIVE_ENV}, else the per-user data folder; "
+                             "'off' switches the archive off)")
     common.add_argument("--json", action="store_true", help="Print the result as JSON")
     host = argparse.ArgumentParser(add_help=False)
     host.add_argument("--host", help="Host name (default: $CHAT_EXPORTER_HOST or this machine's name)")
@@ -43,6 +55,13 @@ def _build_parser() -> argparse.ArgumentParser:
     roots.add_argument("--init", action="store_true",
                        help="Start a new archive if the folder is not one yet")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("sync", parents=[common, host, roots],
+                       help="Bring the archive up to date now: copy new and changed sessions, update the index")
+    p.add_argument("--provider", action="append", choices=INGEST_PROVIDERS, default=[],
+                   help="Provider to sync (repeatable; default: all file-based stores)")
+    p.add_argument("--budget", type=float, default=0, metavar="SECONDS",
+                   help="Stop after about this long and say what is left (default: no limit)")
 
     p = sub.add_parser("ingest", parents=[common, host, roots],
                        help="Copy live session files into the archive, verified, with a manifest")
@@ -71,7 +90,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--until", metavar="YYYY-MM-DD", help="Sessions created on or before this date (UTC)")
     p.add_argument("--sort", choices=("relevance", "recent"), default="relevance")
     p.add_argument("--include-tool-output", action="store_true")
-    p.add_argument("--with-live", action="store_true", help="Also search this machine's live stores")
+    p.add_argument("--with-live", action="store_true", help="Also scan this machine's live stores")
+    _read_options(p)
 
     p = sub.add_parser("read", parents=[common], help="Read one archived session")
     p.add_argument("provider", choices=PROVIDERS)
@@ -83,6 +103,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-tool-output", type=int, default=2_000)
     p.add_argument("--page", type=int, default=0)
     p.add_argument("--from-start", action="store_true", help="Keep the first turns instead of the last")
+    _read_options(p)
 
     p = sub.add_parser("retain", parents=[common, host, roots],
                        help="Move live sessions older than a cutoff into the archive (dry run unless --delete)")
@@ -100,11 +121,26 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> ArchiveConfig:
+    config = resolve_archive(args.archive)
+    if config.root is None:
+        parser.error(f"the archive is switched off ({ARCHIVE_ENV}=off); pass --archive PATH to use one")
+    return config
+
+
 def _root(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Path:
-    root = archive_path(args.archive)
-    if root is None:
-        parser.error(f"no archive given: pass --archive PATH or set {ARCHIVE_ENV}")
-    return root
+    """The archive root for a command that reads an existing archive."""
+    config = _config(parser, args)
+    if not config.explicit and not is_archive(config.root):
+        raise ValueError(f"no archive at {config.root} yet; run `chat-exporter archive sync` to build it")
+    return config.root
+
+
+def _writable_root(parser: argparse.ArgumentParser, args: argparse.Namespace) -> tuple[Path, bool]:
+    """The archive root for a command that writes, and whether it may start the archive:
+    asked for with --init, or the default location."""
+    config = _config(parser, args)
+    return config.root, bool(args.init or not config.explicit)
 
 
 def _date_ms(parser: argparse.ArgumentParser, value: str | None, *, end: bool) -> int | None:
@@ -145,12 +181,41 @@ def _unit_json(result: UnitResult) -> dict[str, object]:
     }
 
 
-def _run_ingest(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    root, host = _root(parser, args), args.host or default_host()
+def _run_sync(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    root, init = _writable_root(parser, args)
+    host = args.host or default_host()
     from .main import _parse_roots
 
-    out = ingest(root, host, args.provider or None, _parse_roots(parser, args.roots),
-                 dry_run=args.dry_run, init=args.init)
+    def say(message: str) -> None:
+        print(message, file=sys.stderr, flush=True)
+
+    result = sync_archive(
+        root, host=host, roots=_parse_roots(parser, args.roots), providers=args.provider or None,
+        budget=args.budget, force=True, wait=60, init=init, progress=None if args.json else say)
+    if result.status in ("error", "unavailable", "busy"):
+        print(f"ERROR: {result.message or result.status}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"host": host, "archive": str(root), **result.as_dict()}, indent=2))
+    else:
+        print(f"Archive {root}, host {host}: {result.copied} file(s) copied or updated, {result.indexed} "
+              f"session file(s) indexed, {result.unchanged} unchanged, in {result.seconds:.1f}s.")
+        if not result.complete:
+            print(f"  Stopped at the time limit with {result.remaining} session(s) still to copy or index; "
+                  "run it again to continue.")
+        for problem in result.problems[:20]:
+            print(f"  problem: {problem}")
+    return 1 if result.problems else 0
+
+
+def _run_ingest(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    root, init = _writable_root(parser, args)
+    host = args.host or default_host()
+    from .main import _parse_roots
+
+    with writer_lock(root) if not args.dry_run else contextlib.nullcontext():
+        out = ingest(root, host, args.provider or None, _parse_roots(parser, args.roots),
+                     dry_run=args.dry_run, init=init)
     summary = {p: {"sessions": len(r), "files": _tally(r), "problems": _problems(r)} for p, r in out.items()}
     failed = any(v["problems"] for v in summary.values())
     if args.json:
@@ -169,8 +234,9 @@ def _run_ingest(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
 
 def _run_index(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     root = _root(parser, args)
-    report = build_index(root, hosts=args.host, sources=args.source, rebuild=args.rebuild,
-                         with_tools=args.with_tools)
+    with writer_lock(root):
+        report = build_index(root, hosts=args.host, sources=args.source, rebuild=args.rebuild,
+                             with_tools=args.with_tools)
     text = (f"Indexed {report['indexed']} file(s), {report['unchanged']} unchanged, "
             f"{report['empty']} empty, {report['removed']} removed.")
     for item in report["unknown_sources"]:
@@ -182,14 +248,11 @@ def _run_index(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
 
 
 def _run_search(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    status = archive_status(args.archive)
-    if not status.ok:
-        print(status.message or f"no archive given: pass --archive PATH or set {ARCHIVE_ENV}", file=sys.stderr)
-        return 1
     result = search_history(
         " ".join(args.query), providers=args.provider or None, workspace=args.workspace, limit=args.limit,
         include_tool_output=args.include_tool_output, recent_days=args.recent_days, sort_by=args.sort,
-        host=args.host, archive=args.archive, include_live=args.with_live,
+        host=args.host, archive=args.archive, include_archive=not args.no_archive,
+        include_live=True if args.with_live else None, sync=not args.no_sync,
         since_ms=_date_ms(parser, args.since, end=False), until_ms=_date_ms(parser, args.until, end=True),
     )
     lines = []
@@ -208,14 +271,11 @@ def _run_search(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
 
 
 def _run_read(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    status = archive_status(args.archive)
-    if not status.ok:
-        print(status.message or f"no archive given: pass --archive PATH or set {ARCHIVE_ENV}", file=sys.stderr)
-        return 1
     result = read_session(
         args.provider, args.session_id, workspace=args.workspace, max_chars=args.max_chars,
         max_tool_output=args.max_tool_output, detail=args.detail, from_end=not args.from_start,
-        page=args.page, host=args.host, archive=args.archive, include_live=False,
+        page=args.page, host=args.host, archive=args.archive, include_archive=not args.no_archive,
+        sync=not args.no_sync,
     )
     if args.json:
         print(json.dumps(result, indent=2, default=str))
@@ -227,7 +287,8 @@ def _run_read(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
 
 def _run_retain(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    root, host = _root(parser, args), args.host or default_host()
+    root, init = _writable_root(parser, args)
+    host = args.host or default_host()
     from .main import _parse_roots
 
     def reindex(index_host: str, providers: list[str]) -> None:
@@ -235,9 +296,10 @@ def _run_retain(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
         if report["errors"]:
             raise RuntimeError("indexing failed, nothing was removed: " + "; ".join(report["errors"]))
 
-    report = retain(root, host, args.provider or None, _parse_roots(parser, args.roots),
-                    older_than_days=args.older_than_days, delete=args.delete, init=args.init,
-                    reindex=reindex)
+    with writer_lock(root) if args.delete else contextlib.nullcontext():
+        report = retain(root, host, args.provider or None, _parse_roots(parser, args.roots),
+                        older_than_days=args.older_than_days, delete=args.delete, init=init,
+                        reindex=reindex)
     moved = sum(1 for r in report.eligible)
     size = sum(f.size for r in report.eligible for f in r.files)
     problems = _problems(report.eligible)
@@ -290,7 +352,7 @@ def _run_verify(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
 
 
 _COMMANDS = {
-    "ingest": _run_ingest, "index": _run_index, "search": _run_search, "read": _run_read,
+    "sync": _run_sync, "ingest": _run_ingest, "index": _run_index, "search": _run_search, "read": _run_read,
     "retain": _run_retain, "stats": _run_stats, "verify": _run_verify,
 }
 

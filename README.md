@@ -1,9 +1,11 @@
 # Chat Exporter
 
 Export local AI coding chat sessions to structured Markdown files, organized by
-provider and workspace, to Parquet tables for analysis, and to a read-only MCP
-server that searches past chats. An optional archive keeps raw copies of old
-chats, with a search index, so they can leave the live stores and stay findable.
+provider and workspace, to Parquet tables for analysis, and to an MCP
+server that searches past chats. By default it also keeps an archive: raw copies
+of your chat stores plus one search index, updated automatically, so searches
+read a single index instead of rescanning every store and old chats can leave
+the live stores and stay findable.
 
 The Python distribution and command are named `chat-exporter`.
 
@@ -166,9 +168,10 @@ tooling: every field above, plus tool call IDs, canonical tool names,
 per-call error flags, and raw timing values.
 
 Exporting opens source stores read-only and writes only beneath the selected
-output directory. The `archive` commands write only inside the archive
-(`ingest`, `index`, and `retain --delete`, which also copies into it), and only
-`retain --delete` removes anything from a live store.
+output directory, and it reads the live stores directly, not the archive. The
+archive is written by searches and reads (automatic sync) and by the `archive`
+commands (`sync`, `ingest`, `index`, and `retain --delete`, which also copies into
+it), and only `retain --delete` removes anything from a live store.
 
 ## Parquet output
 
@@ -198,8 +201,9 @@ files with any Parquet reader, for example `polars.read_parquet`.
 
 ## Chat-history MCP server
 
-`chat-exporter-mcp` runs a read-only `chat-history` MCP server over stdio. Register it
-with any MCP client, for example:
+`chat-exporter-mcp` runs a `chat-history` MCP server over stdio. It never changes your
+chat stores; the only thing it writes is the archive. Register it with any MCP client,
+for example:
 
 ```bash
 uv run --directory <CHECKOUT> --frozen chat-exporter-mcp
@@ -207,8 +211,8 @@ uv run --directory <CHECKOUT> --frozen chat-exporter-mcp
 uv run python mcp_server.py
 ```
 
-It reads the current local provider stores directly, so an export is not required
-before searching. The `search_chat_history` tool returns ranked snippets and
+Searches read the [archive](#archive) (on by default, brought up to date before
+each search or read), so an export is not required before searching. The `search_chat_history` tool returns ranked snippets and
 session IDs; pass a result to `read_chat_session` for a bounded transcript.
 `read_chat_session` takes a `detail` level:
 
@@ -236,31 +240,43 @@ pages, each part marked, so `page` reaches all of it. Turn numbers are the same
 at every detail level (a background-task notification joins the turn before it). The result reports `truncated`, `page` and `pages`. Each
 `search_chat_history` result carries `last_activity_at` and `turns`.
 
-With an archive configured (see below), both tools also cover it. Each search
-result carries `host` and `origin` (`live` or `archive`), and the response has an
-`archive` entry with its `status`: `ok`, `not_configured`, `no_index` (raw files
-but no index yet) or `unavailable` (configured but the folder is not there, for
-example an unmounted volume; the response says live stores only were searched, so
-an empty result is not mistaken for "never discussed"). Optional `host` restricts a
-search or a read to one machine (its live stores count as the local host), and `include_archive=false`
-searches the live stores only. A relevance search alternates between live and
-archive hits, because their scores are not comparable; `sort_by="recent"` merges
-them by date. `read_chat_session` reads the live store first, then the archive
-(the result's `origin` and `host` say which); an archived copy of a session that
-is also still live is not listed twice.
+Both tools read the archive first; see [Archive](#archive) for how it is kept
+current. Each search result carries `host` and `origin` (`live` or `archive`),
+and the response has an `archive` entry with its `status`:
+
+| `status` | Meaning |
+|---|---|
+| `ok` | The archive was searched. |
+| `disabled` | It is switched off; only the live stores were scanned. |
+| `unavailable` | The configured folder is not an archive, for example an unmounted volume. It was not written to; the live stores were scanned and the response says so. |
+| `no_index` | Raw files but no index yet. Live stores were scanned. |
+| `error` | The index could not be read. Live stores were scanned. |
+
+The `archive` entry also has a `sync` entry (what the pre-search sync did) and,
+whenever results are not from the archive alone, a `note` saying why. Live
+stores are scanned in addition to the archive while it is incomplete (a first
+build that has not finished, a failed sync), and always for `agy` and `opencode`,
+which the archive cannot copy. Optional `host` restricts a search or a read to
+one machine (its live stores count as the local host), and `include_archive=false`
+scans the live stores only, which also finds a session from the last minute.
+A relevance search that covers both alternates between live and archive hits,
+because their scores are not comparable; `sort_by="recent"` merges them by date.
+`read_chat_session` reads the archive first, then the live stores (the result's
+`origin` and `host` say which); an archived copy of a session that is also
+still live is not listed twice.
 
 The server searches all supported providers by default. Restrict a search with
 provider names (`copilot`, `copilot-cli`, `copilot-desktop`, `claude`, `codex`,
 `agy`, or `opencode`) or a workspace substring. Use `recent_days` to restrict results to
 sessions created in the last N days. Omit the query to browse the most recent
 sessions, with `limit` controlling how many are returned; use `sort_by="recent"`
-to order a matching query by recency instead of relevance. All operations are
-read-only.
+to order a matching query by recency instead of relevance. The tools do not modify
+the chat stores.
 
 ## Archive
 
-An archive is a folder (typically on an encrypted volume) holding raw copies of
-chat stores, a manifest of checksums, and a search index:
+The archive is on by default. It is a folder holding raw copies of your chat
+stores, a manifest of checksums, and a search index:
 
 ```text
 <archive>/
@@ -268,6 +284,7 @@ chat stores, a manifest of checksums, and a search index:
   raw/<host>/<source>/...         raw files, laid out like the provider's own store
   manifest/<host>/<source>.json   sha256, size and mtime of every file copied in
   index.sqlite                    derived full-text index; rebuildable from raw/
+  sync.json, sync.lock            sync state and writer lock
 ```
 
 `<source>` is a provider name, and its folder mirrors that provider's store root
@@ -276,53 +293,108 @@ can also be given to `--root NAME=PATH`. A source folder holding a whole copied
 home folder (`claude/.claude/projects/...`) is read too. Stores staged by hand
 are indexed like ingested ones.
 
-**Configuring the root.** Pass `--archive PATH` to any `archive` command, or set
-`CHAT_EXPORTER_ARCHIVE` (this is also how the MCP server finds it: put the
-variable in the server's environment). `CHAT_EXPORTER_HOST` sets this machine's
-host name for the archive; it defaults to the machine's hostname. Commands that
-write refuse a folder that is not already an archive (no `archive.json`, `raw/`
-or `index.sqlite`), so an unmounted volume's empty mount point is never written
-to; pass `--init` to start a new archive.
+### Where it lives, and how to move or switch it off
+
+| Setting | Effect |
+|---|---|
+| (nothing) | `$XDG_DATA_HOME/chat-exporter/archive`, else `~/.local/share/chat-exporter/archive`. On macOS `~/Library/Application Support/chat-exporter/archive`; on Windows `%LOCALAPPDATA%\chat-exporter\archive`. Created on first use. |
+| `CHAT_EXPORTER_ARCHIVE=<path>` or `--archive <path>` | Use that folder instead (the flag wins). The MCP server reads the variable from its environment. |
+| `CHAT_EXPORTER_ARCHIVE=off` or `--no-archive` | No archive: searches and reads scan the live stores, as before. (`off`, `none`, `no`, `false`, `0` and `disabled` all work; `--no-archive` is on `archive search` and `archive read`.) |
+| `CHAT_EXPORTER_HOST` | This machine's host name inside the archive (default: the machine's hostname). |
+| `CHAT_EXPORTER_SYNC_COOLDOWN` | Seconds between automatic syncs (default 60; 0 syncs on every call). |
+| `CHAT_EXPORTER_SYNC_BUDGET` | Seconds an automatic sync may take before it stops and carries on next time (default 10; 0 for no limit). |
+
+To move the archive, move the folder and point `CHAT_EXPORTER_ARCHIVE` at its
+new place. Only the default location is ever created on demand. A folder you
+configure that is not an archive (no `archive.json`, `raw/` or `index.sqlite`),
+such as the empty mount point of a volume that is not mounted, is never written
+to: searches fall back to the live stores with status `unavailable`, and the
+write commands refuse it unless you pass `--init` to start a new archive there.
+
+**Privacy.** The archive holds a second copy of everything in your chat stores,
+including pasted secrets, file contents and tool output, and it keeps sessions
+after a client deletes them. If that matters, put it on an encrypted volume
+(set `CHAT_EXPORTER_ARCHIVE`) or switch it off. Keep the folder private to your account.
+
+### Automatic sync
+
+Before a search or read (the MCP tools and `archive search` / `archive read`),
+the archive is brought up to date:
+
+- New and grown sessions are copied in and indexed; unchanged ones are found by
+  size and modification time and are neither hashed, copied nor parsed again.
+- A sync that finished less than the cooldown ago (60 seconds) is not repeated, so
+  a burst of calls syncs once. A session written inside that window can be missing
+  from archive results until the next sync; `include_archive=false` (or
+  `--no-archive`) scans the live stores directly.
+- One process syncs at a time (a lock file in the archive). A call that finds it
+  taken reads the archive as it stands, and the manual write commands wait for it.
+- A sync stops after the time budget (10 seconds), newest sessions first, so the
+  first run on a large history does not hold a search up. Until the archive is
+  complete, results also scan the live stores and say so; each call carries on from
+  where the last stopped. Run `chat-exporter archive sync` once to build it in one go,
+  with progress on stderr.
+- The archive keeps what it has copied. A session deleted from a client stays
+  archived. If a sync fails (disk full, permissions), reads fall back to the live
+  stores, the response says why, and the failure is not retried until the cooldown
+  has passed.
+
+For scale: on a synthetic set of 2,000 sessions of 60 turns (350 MB), the first sync
+took about 5.5 seconds, a sync with nothing changed 0.1 seconds, and one with ten
+changed sessions 0.2 seconds; a call inside the cooldown costs well under a
+millisecond. Real histories differ in size, which is what the budget is for.
+
+### Commands
 
 ```bash
-# Copy this machine's live Claude, Codex and Copilot stores in (verified by
-# checksum; repeatable; never deletes anything). --dry-run lists what would copy.
-chat-exporter archive ingest --archive <ARCHIVE> --init
+# Build or update the archive now (also what an automatic sync does). --budget SECONDS
+# limits the run; --root NAME=PATH reads a store from elsewhere; --init starts a
+# new archive at a configured folder.
+chat-exporter archive sync
 
-# Build or update the search index (--rebuild starts over; --with-tools also
-# indexes tool output, which makes the index much larger)
-chat-exporter archive index --archive <ARCHIVE>
+# Search; all words must appear, a word matches as a prefix. --with-live also
+# scans the live stores; --no-sync reads the archive as it is; --no-archive
+# scans the live stores only.
+chat-exporter archive search ledger rounding --provider codex --since 2026-01-01
+chat-exporter archive search --json "release notes"
 
-# Search; all words must appear, a word matches as a prefix
-chat-exporter archive search --archive <ARCHIVE> ledger rounding --provider codex --since 2026-01-01
-chat-exporter archive search --archive <ARCHIVE> --with-live --json "release notes"
+# Read one session (same detail and paging options as the MCP tool)
+chat-exporter archive read claude <SESSION_ID> --detail standard
 
-# Read one archived session (same detail and paging options as the MCP tool)
-chat-exporter archive read claude <SESSION_ID> --archive <ARCHIVE> --detail standard
+chat-exporter archive stats
+chat-exporter archive verify          # re-hash raw files against the manifest
 
-chat-exporter archive stats --archive <ARCHIVE>
-chat-exporter archive verify --archive <ARCHIVE>    # re-hash raw files against the manifest
+# The steps sync runs, one at a time: copy live files in (verified by checksum,
+# never deletes; --dry-run lists what would copy), then build or update the index
+# (--rebuild starts over; --with-tools also indexes tool output, which makes the
+# index much larger)
+chat-exporter archive ingest [--dry-run] [--init]
+chat-exporter archive index [--rebuild] [--with-tools]
 ```
 
-`ingest` copies the file-based stores (`claude`, `codex`, `copilot`,
+Every `archive` command takes `--archive PATH` to use another folder.
+
+`sync` and `ingest` copy the file-based stores (`claude`, `codex`, `copilot`,
 `copilot-cli`, `copilot-desktop`) from their default locations or `--root`. A
 session's companion files travel with it (a Claude session's folder of subagent
 transcripts and saved tool results; a Copilot CLI session's folder). If an
 archived copy differs from the live file, the live file replaces it only when it
 still begins with every archived byte (the log grew); otherwise it is reported as
 a conflict and the archive is left alone. `--json` lists every live file now safely archived. The
-database-backed stores (`agy`, `opencode`) are not copied by `ingest`; place a
-copy under `raw/<host>/<source>/` and `archive index` reads it.
+database-backed stores (`agy`, `opencode`) are not copied; place a copy under
+`raw/<host>/<source>/` and `archive index` reads it. Until then, searches scan them
+live.
 
 ### Retention
 
-`retain` moves old sessions out of the live stores. It is manual (no timer) and a
-dry run unless `--delete` is given:
+`retain` moves old sessions out of the live stores. It is manual (nothing runs it
+on a timer), and a dry run unless `--delete` is given. It works on the default
+archive like any other:
 
 ```bash
-chat-exporter archive retain --archive <ARCHIVE>                    # what would move
-chat-exporter archive retain --archive <ARCHIVE> --older-than-days 30 --list
-chat-exporter archive retain --archive <ARCHIVE> --delete          # do it
+chat-exporter archive retain                    # what would move
+chat-exporter archive retain --older-than-days 30 --list
+chat-exporter archive retain --delete           # do it
 ```
 
 It covers `claude`, `codex` and `copilot` (the VS Code extension), and only

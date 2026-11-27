@@ -18,11 +18,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import socket
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +48,10 @@ HOST_ENV = "CHAT_EXPORTER_HOST"
 FORMAT_VERSION = 1
 MARKER = "archive.json"
 INDEX_NAME = "index.sqlite"
+STATE_NAME = "sync.json"
+LOCK_NAME = "sync.lock"
+# CHAT_EXPORTER_ARCHIVE set to one of these (or --no-archive) turns the archive off.
+OFF_VALUES = frozenset({"off", "none", "no", "false", "0", "disabled", "disable"})
 
 # Stores made of one file (or one folder) per session, which ingest can copy.
 INGEST_PROVIDERS = ("copilot", "copilot-cli", "copilot-desktop", "claude", "codex")
@@ -78,17 +83,55 @@ def check_segment(value: str, what: str) -> str:
     return value
 
 
+def default_archive_root() -> Path:
+    """Where the archive lives when nothing is configured: the platform's per-user
+    data folder (`$XDG_DATA_HOME` or `~/.local/share` on Linux, Application Support
+    on macOS, `%LOCALAPPDATA%` on Windows) plus `chat-exporter/archive`."""
+    system = platform.system()
+    home = Path.home()
+    if system == "Darwin":
+        base = home / "Library" / "Application Support"
+    elif system == "Windows":
+        base = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        base = Path(xdg) if xdg and Path(xdg).is_absolute() else home / ".local" / "share"
+    return base / "chat-exporter" / "archive"
+
+
+@dataclass(frozen=True)
+class ArchiveConfig:
+    """Which archive to use. `root` is None when the archive is switched off.
+    `explicit` is False only for the default location, the one place an archive
+    may be created without being asked."""
+    root: Path | None
+    explicit: bool = False
+
+
+def resolve_archive(explicit: str | Path | None = None, *, disabled: bool = False) -> ArchiveConfig:
+    """The archive in force: `explicit` (a path, or an off word), else CHAT_EXPORTER_ARCHIVE
+    (a path, or an off word), else the default location."""
+    if disabled:
+        return ArchiveConfig(None)
+    raw = str(explicit).strip() if explicit else os.environ.get(ARCHIVE_ENV, "").strip()
+    if raw.lower() in OFF_VALUES:
+        return ArchiveConfig(None)
+    if raw:
+        return ArchiveConfig(Path(raw).expanduser(), explicit=True)
+    return ArchiveConfig(default_archive_root(), explicit=False)
+
+
 def archive_path(explicit: str | Path | None = None) -> Path | None:
-    """The configured archive root: the explicit value, else CHAT_EXPORTER_ARCHIVE."""
-    raw = str(explicit) if explicit else os.environ.get(ARCHIVE_ENV, "").strip()
-    return Path(raw).expanduser() if raw else None
+    """The archive root in force, or None when the archive is off."""
+    return resolve_archive(explicit).root
 
 
 @dataclass(frozen=True)
 class ArchiveStatus:
-    state: str  # "not_configured", "unavailable", "no_index" or "ok"
+    state: str  # "disabled", "unavailable", "no_index" or "ok"
     root: Path | None = None
     message: str = ""
+    explicit: bool = False
 
     @property
     def ok(self) -> bool:
@@ -98,6 +141,7 @@ class ArchiveStatus:
         data: dict[str, object] = {"status": self.state, "configured": self.root is not None}
         if self.root is not None:
             data["root"] = str(self.root)
+            data["location"] = "configured" if self.explicit else "default"
         if self.message:
             data["message"] = self.message
         return data
@@ -112,23 +156,26 @@ def is_archive(root: Path) -> bool:
         return False
 
 
-def archive_status(explicit: str | Path | None = None) -> ArchiveStatus:
-    root = archive_path(explicit)
+def archive_status(explicit: str | Path | None = None, *, disabled: bool = False) -> ArchiveStatus:
+    config = resolve_archive(explicit, disabled=disabled)
+    root = config.root
     if root is None:
-        return ArchiveStatus("not_configured")
+        return ArchiveStatus("disabled", message="The archive is switched off; results cover the live stores only.")
     if not is_archive(root):
-        return ArchiveStatus(
-            "unavailable", root,
-            "The archive is configured but not available (is its volume mounted?). "
-            "Results cover the live stores only; older chats may exist in the archive.",
-        )
+        if config.explicit:
+            message = ("The archive is configured but not available (is its volume mounted?). "
+                       "Results cover the live stores only; older chats may exist in the archive.")
+        else:
+            message = ("The default archive has not been created yet. Results cover the live stores only; "
+                       "run `chat-exporter archive sync` to build it.")
+        return ArchiveStatus("unavailable", root, message, config.explicit)
     if not (root / INDEX_NAME).is_file():
         return ArchiveStatus(
             "no_index", root,
-            "The archive has no search index yet; run `chat-exporter archive index`. "
-            "Results cover the live stores only.",
+            "The archive has no search index yet; run `chat-exporter archive sync`. "
+            "Results cover the live stores only.", config.explicit,
         )
-    return ArchiveStatus("ok", root)
+    return ArchiveStatus("ok", root, explicit=config.explicit)
 
 
 def init_archive(root: Path) -> None:
@@ -180,6 +227,90 @@ def sha256_file(path: Path) -> str:
         while chunk := stream.read(_CHUNK):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Writer lock and sync state
+# ---------------------------------------------------------------------------
+
+class ArchiveBusy(RuntimeError):
+    """Another process is writing to the archive."""
+
+
+def _try_lock(handle) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(handle) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextmanager
+def archive_lock(root: Path, *, wait: float = 0.0) -> Iterator[None]:
+    """Hold the archive's writer lock. Everything that rewrites manifests or the
+    index (sync, ingest, index, retention) takes it, so two processes never
+    interleave. The operating system drops it if the holder dies. Waits up to
+    `wait` seconds, then raises ArchiveBusy. The folder must already be an
+    archive: this creates the lock file."""
+    handle = (root / LOCK_NAME).open("a+b")
+    try:
+        deadline = time.monotonic() + wait
+        while not _try_lock(handle):
+            if time.monotonic() >= deadline:
+                raise ArchiveBusy(f"another chat-exporter process is updating the archive at {root}; try again shortly")
+            time.sleep(0.1)
+        try:
+            yield
+        finally:
+            _unlock(handle)
+    finally:
+        handle.close()
+
+
+@contextmanager
+def writer_lock(root: Path, *, wait: float = 60.0) -> Iterator[None]:
+    """`archive_lock` for a folder that may not be an archive yet (it is about to be
+    created): no lock is taken then, and nothing is written to a bare folder."""
+    if is_archive(root):
+        with archive_lock(root, wait=wait):
+            yield
+    else:
+        yield
+
+
+def read_sync_state(root: Path) -> dict:
+    try:
+        data = json.loads((root / STATE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_sync_state(root: Path, state: dict) -> None:
+    _write_json(root / STATE_NAME, state)
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +546,11 @@ class FileResult:
     def ok(self) -> bool:
         return self.status in ("copied", "updated", "unchanged")
 
+    @property
+    def transient(self) -> bool:
+        """A failure that a later attempt is expected to fix (the live file was being written)."""
+        return self.status == "error" and self.detail.startswith(_CHANGED_WHILE_COPYING)
+
 
 @dataclass
 class UnitResult:
@@ -430,6 +566,9 @@ class UnitResult:
     @property
     def key(self) -> str:
         return self.files[0].rel if self.files else ""
+
+
+_CHANGED_WHILE_COPYING = "source changed while it was being copied"
 
 
 def _copy_verified(src: Path, dest: Path) -> tuple[str, int, int]:
@@ -450,7 +589,7 @@ def _copy_verified(src: Path, dest: Path) -> tuple[str, int, int]:
             os.fsync(writer.fileno())
         after = src.stat()
         if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
-            raise OSError("source changed while it was being copied")
+            raise OSError(_CHANGED_WHILE_COPYING)
         os.chmod(tmp, 0o600)
         os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns))
         if sha256_file(tmp) != digest.hexdigest():
@@ -491,6 +630,29 @@ def _backup_sqlite(src: Path, dest: Path) -> tuple[str, int, int]:
     return digest, dest.stat().st_size, before.st_mtime_ns
 
 
+def _sqlite_sig(src: Path) -> str:
+    """Size and mtime of a database and its write-ahead log: changes land in the log first."""
+    parts = []
+    for path in (src, src.with_name(src.name + "-wal")):
+        try:
+            st = path.stat()
+            parts.append(f"{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append("-")
+    return "/".join(parts)
+
+
+def _copy_retrying(src: Path, dest: Path) -> tuple[str, int, int]:
+    """`_copy_verified`, tried again when the live file was appended to mid-copy."""
+    for attempt in range(3):
+        try:
+            return _copy_verified(src, dest)
+        except OSError as exc:
+            if attempt == 2 or not str(exc).startswith(_CHANGED_WHILE_COPYING):
+                raise
+    raise AssertionError("unreachable")
+
+
 def _ingest_file(
     src: Path, rel: str, dest_dir: Path, manifest: dict[str, dict], *,
     dry_run: bool, sqlite_file: bool = False,
@@ -502,9 +664,13 @@ def _ingest_file(
         return FileResult(rel, "error", detail=str(exc))
     result = FileResult(rel, "", st.st_size, st.st_mtime_ns)
     entry = manifest.get(rel)
+    sig = _sqlite_sig(src) if sqlite_file else ""
     try:
         if dest.is_file():
             dest_size = dest.stat().st_size
+            if sqlite_file and entry and entry.get("src_sig") == sig:
+                result.status, result.sha256 = "unchanged", str(entry.get("sha256", ""))
+                return result
             if not sqlite_file and entry and entry.get("size") == st.st_size == dest_size \
                     and entry.get("mtime_ns") == st.st_mtime_ns:
                 result.status, result.sha256 = "unchanged", str(entry.get("sha256", ""))
@@ -532,28 +698,39 @@ def _ingest_file(
             sha, size, mtime = _backup_sqlite(src, dest)
             if sha == old:
                 result.status, result.sha256 = "unchanged", sha
+                if entry is not None:
+                    entry["src_sig"] = sig
                 return result
         else:
-            sha, size, mtime = _copy_verified(src, dest)
+            sha, size, mtime = _copy_retrying(src, dest)
     except (OSError, sqlite3.Error) as exc:
         result.status, result.detail = "error", str(exc)
         return result
     result.status = "updated" if action == "update" else "copied"
     result.sha256, result.size, result.mtime_ns = sha, size, mtime
     manifest[rel] = {"sha256": sha, "size": size, "mtime_ns": mtime, "ingested_at": _now_iso()}
+    if sqlite_file:
+        manifest[rel]["src_sig"] = sig
     return result
 
 
 def ingest_units(
     root: Path, host: str, source: str, units: Iterable[Unit], *, dry_run: bool = False,
+    stop: Callable[[], bool] | None = None,
 ) -> list[UnitResult]:
-    """Copy units into raw/<host>/<source>, verified, and record them in the manifest."""
+    """Copy units into raw/<host>/<source>, verified, and record them in the manifest.
+    `stop`, checked before each unit once some unit has needed work, ends the run
+    early (so a run always makes progress); the caller sees how many units were
+    done from the length of the result."""
     dest_dir = source_dir(root, host, source)
     manifest = load_manifest(root, host, source)
     results: list[UnitResult] = []
     done_shared: set[str] = set()
+    worked = False
     try:
         for unit in units:
+            if stop is not None and worked and stop():
+                break
             result = UnitResult(unit.provider, unit=unit)
             for path, rel in unit.files:
                 result.files.append(_ingest_file(path, rel, dest_dir, manifest, dry_run=dry_run))
@@ -563,6 +740,7 @@ def ingest_units(
                 done_shared.add(rel)
                 result.shared.append(_ingest_file(
                     path, rel, dest_dir, manifest, dry_run=dry_run, sqlite_file=path.suffix == ".db"))
+            worked = worked or any(f.status != "unchanged" for f in result.files + result.shared)
             results.append(result)
     finally:
         if not dry_run and results:
