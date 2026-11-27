@@ -48,7 +48,6 @@ HOST_ENV = "CHAT_EXPORTER_HOST"
 FORMAT_VERSION = 1
 MARKER = "archive.json"
 INDEX_NAME = "index.sqlite"
-STATE_NAME = "sync.json"
 LOCK_NAME = "sync.lock"
 # CHAT_EXPORTER_ARCHIVE set to one of these (or --no-archive) turns the archive off.
 OFF_VALUES = frozenset({"off", "none", "no", "false", "0", "disabled", "disable"})
@@ -301,16 +300,23 @@ def writer_lock(root: Path, *, wait: float = 60.0) -> Iterator[None]:
         yield
 
 
-def read_sync_state(root: Path) -> dict:
+def _state_path(root: Path, host: str) -> Path:
+    return root / f"sync-{check_segment(host, 'host')}.json"
+
+
+def read_sync_state(root: Path, host: str) -> dict:
+    """What this host's last sync left behind (one file per host, so machines
+    sharing an archive do not overwrite each other's)."""
     try:
-        data = json.loads((root / STATE_NAME).read_text(encoding="utf-8"))
+        data = json.loads(_state_path(root, host).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
-def write_sync_state(root: Path, state: dict) -> None:
-    _write_json(root / STATE_NAME, state)
+def write_sync_state(root: Path, host: str, state: dict) -> None:
+    _require_present(root)
+    _write_json(_state_path(root, host), state)
 
 
 # ---------------------------------------------------------------------------
@@ -524,7 +530,16 @@ def load_manifest(root: Path, host: str, source: str) -> dict[str, dict]:
     return files if isinstance(files, dict) else {}
 
 
+def _require_present(root: Path) -> None:
+    """Refuse to write into a folder that has stopped being an archive. A volume
+    that is unmounted mid-run leaves an empty mount point; creating folders in it
+    would put raw chats on the disk underneath and make it look like an archive."""
+    if not is_archive(root):
+        raise OSError(f"{root} is no longer available as an archive (unmounted?); nothing more was written")
+
+
 def save_manifest(root: Path, host: str, source: str, files: dict[str, dict]) -> None:
+    _require_present(root)
     _write_json(manifest_path(root, host, source),
                 {"format": FORMAT_VERSION, "host": host, "source": source, "files": files})
 
@@ -679,6 +694,9 @@ def _ingest_file(
                 live_sha = sha256_file(src)
                 if live_sha == sha256_file(dest):
                     result.status, result.sha256 = "unchanged", live_sha
+                    # Remember it, so the next run settles this file by stat alone.
+                    manifest[rel] = {"sha256": live_sha, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                     "ingested_at": (entry or {}).get("ingested_at") or _now_iso()}
                     return result
             # The archived copy differs. Logs only grow, so the live file may replace
             # it only when it still starts with every archived byte; anything else
@@ -719,7 +737,7 @@ def ingest_units(
     stop: Callable[[], bool] | None = None,
 ) -> list[UnitResult]:
     """Copy units into raw/<host>/<source>, verified, and record them in the manifest.
-    `stop`, checked before each unit once some unit has needed work, ends the run
+    `stop`, checked before each unit once some unit has been copied, ends the run
     early (so a run always makes progress); the caller sees how many units were
     done from the length of the result."""
     dest_dir = source_dir(root, host, source)
@@ -731,6 +749,8 @@ def ingest_units(
         for unit in units:
             if stop is not None and worked and stop():
                 break
+            if not dry_run:
+                _require_present(root)
             result = UnitResult(unit.provider, unit=unit)
             for path, rel in unit.files:
                 result.files.append(_ingest_file(path, rel, dest_dir, manifest, dry_run=dry_run))
@@ -740,7 +760,7 @@ def ingest_units(
                 done_shared.add(rel)
                 result.shared.append(_ingest_file(
                     path, rel, dest_dir, manifest, dry_run=dry_run, sqlite_file=path.suffix == ".db"))
-            worked = worked or any(f.status != "unchanged" for f in result.files + result.shared)
+            worked = worked or any(f.status in ("copied", "updated") for f in result.files + result.shared)
             results.append(result)
     finally:
         if not dry_run and results:

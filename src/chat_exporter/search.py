@@ -10,9 +10,12 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Iterable, Literal
 
+from . import archive as _archive_module
 from .archive import (
     BULK_PROVIDERS,
+    INGEST_PROVIDERS,
     ArchiveStatus,
+    StoreParser,
     archive_status,
     default_host,
     read_sync_state,
@@ -302,7 +305,7 @@ def _prepare_archive(
     if result is not None:
         return status, result, result.complete
     # Not syncing: read the archive as it is, trusting it unless its last sync said it was unfinished.
-    return status, None, bool(read_sync_state(status.root).get("complete", True))
+    return status, None, bool(read_sync_state(status.root, default_host()).get("complete", True))
 
 
 def _live_providers(selected: Iterable[str], status: ArchiveStatus, complete: bool,
@@ -374,7 +377,7 @@ def search_history(
         archived = []
         archive_info.update(status="error", note=f"The archive index could not be read ({exc}); "
                             "results cover the live stores only.")
-        if not live_set and (host is None or host == local):
+        if include_live is not False and (host is None or host == local):
             response = search_discovered(
                 iter_discover(set(selected)), query, workspace=workspace, limit=limit,
                 include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
@@ -572,6 +575,30 @@ def _render_read(
     }
 
 
+def _fresher_live_copy(row: sqlite3.Row, root: Path, local: str) -> ChatSession | None:
+    """The live file behind an archived session of this machine, parsed, when it no
+    longer matches its archived copy (the session moved on since the last sync)."""
+    source = row["source"]
+    if row["host"] != local or source not in INGEST_PROVIDERS:
+        return None
+    try:
+        archived = (root / "raw" / row["host"] / source / row["relpath"]).stat()
+    except OSError:
+        return None
+    for store in _archive_module.live_roots(source):
+        live = store / row["relpath"]
+        try:
+            current = live.stat()
+            if (current.st_size, current.st_mtime_ns) == (archived.st_size, archived.st_mtime_ns):
+                return None
+            session = StoreParser(source, store).parse(live)
+        except Exception:  # unreadable or half-written: the archived copy will do
+            continue
+        if session is not None and (session.session_id or live.stem) == row["session_id"]:
+            return session
+    return None
+
+
 def read_session(
     provider: str,
     session_id: str,
@@ -630,12 +657,16 @@ def read_session(
             rows, index_error = [], f"The archive index could not be read ({exc})."
         rows = sorted(rows, key=lambda row: row["host"] != local)  # this machine's copy first
         for row in rows:
-            try:
-                session = load_session(status.root, row)
-            except OSError:
-                continue  # the index names a file that is gone; try the next match
+            origin = "live"
+            session = _fresher_live_copy(row, status.root, local)
+            if session is None:
+                origin = "archive"
+                try:
+                    session = load_session(status.root, row)
+                except OSError:
+                    continue  # the index names a file that is gone; try the next match
             if session is not None:
-                result = {**_render_read(session, **options), "origin": "archive", "host": row["host"]}
+                result = {**_render_read(session, **options), "origin": origin, "host": row["host"]}
                 if len(rows) > 1:
                     result["archive_matches"] = len(rows)
                 return result

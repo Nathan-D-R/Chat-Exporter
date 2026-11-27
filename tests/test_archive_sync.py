@@ -108,6 +108,31 @@ class DefaultArchiveTests(SyncWorkspace):
         self.assertIn("quartz question", read["content"])
         discover.assert_not_called()
 
+    def test_a_read_inside_the_cooldown_still_sees_a_session_that_grew(self):
+        path = make_claude(self.claude, "proj-a", "s1", "quartz question", "granite answer", days=0)
+        os.environ[archive_sync.COOLDOWN_ENV] = str(WINDOW)
+        with mock.patch.object(search, "iter_discover", return_value=[]):
+            first = search.read_session("claude", "s1")
+            self.assertEqual(first["origin"], "archive")
+            with path.open("a") as stream:
+                stream.write("\n" + json.dumps({"type": "user", "timestamp": "2026-01-01T00:01:00Z",
+                                                "message": {"role": "user", "content": "a newer message"}}))
+            second = search.read_session("claude", "s1")
+        self.assertEqual(second["origin"], "live")
+        self.assertIn("a newer message", second["content"])
+        self.assertNotIn("a newer message", first["content"])
+
+    def test_a_damaged_index_falls_back_to_a_full_live_scan(self):
+        make_claude(self.claude, "proj-a", "s1", "quartz question", "granite answer", days=0)
+        self.search()
+        (self.default_root / archive.INDEX_NAME).write_bytes(b"this is not a database" * 100)
+        live = [_live_item("s1", "Live one", "quartz")]
+        with mock.patch.object(search, "iter_discover", return_value=live) as discover:
+            result = search.search_history("quartz", sync=False)
+        self.assertEqual(result["archive"]["status"], "error")
+        self.assertEqual({h["origin"] for h in result["results"]}, {"live"})
+        self.assertEqual(discover.call_args_list[-1][0][0], set(search.PROVIDERS))
+
     def test_read_of_an_unknown_session_scans_live_before_giving_up(self):
         make_claude(self.claude, "proj-a", "s1", "quartz question", "granite answer", days=0)
         live = [_live_item("fresh", "Fresh", "just started")]
@@ -237,7 +262,7 @@ class IncrementalSyncTests(SyncWorkspace):
         self.assertTrue(step.complete)
         self.assertEqual(archive_index.index_info(self.default_root)["sessions"], 6)
 
-    def test_an_unreadable_live_file_is_a_problem_not_a_reason_to_rescan_forever(self):
+    def test_a_file_the_archive_cannot_hold_leaves_it_incomplete_but_is_not_retried_inside_the_cooldown(self):
         make_claude(self.claude, "proj-a", "s1", "quartz question", "answer")
         real = archive._ingest_file
 
@@ -248,8 +273,87 @@ class IncrementalSyncTests(SyncWorkspace):
 
         with mock.patch.object(archive, "_ingest_file", side_effect=fail):
             result = self.sync()
-        self.assertEqual((result.status, result.complete), ("synced", True))
+        self.assertEqual((result.status, result.complete, result.unarchived), ("synced", False, 1))
         self.assertEqual(len(result.problems), 1)
+        self.assertIn("could not be archived", result.message)
+        with mock.patch.object(archive_sync, "_sync_locked") as work:
+            again = archive_sync.sync_archive(cooldown=WINDOW)
+            work.assert_not_called()
+        self.assertEqual((again.status, again.complete), ("cooldown", False))
+        # readers scan the live stores too, so the session is not lost
+        live = [_live_item("s1", "Live one", "quartz")]
+        with mock.patch.object(search, "iter_discover", return_value=live) as discover:
+            found = search.search_history("quartz", sync=False)
+        discover.assert_called_once()
+        self.assertEqual(self.ids(found), {"s1"})
+
+    def test_a_session_rewritten_instead_of_appended_to_is_reported_and_read_live(self):
+        path = make_claude(self.claude, "proj-a", "s1", "quartz original", "answer")
+        self.sync()
+        path.write_text(path.read_text().replace("original", "rewritten") + "\n" + json.dumps(
+            {"type": "user", "timestamp": "2026-01-01T00:02:00Z", "message": {"role": "user", "content": "more"}}))
+        result = self.sync()
+        self.assertEqual((result.complete, result.unarchived), (False, 1))
+        self.assertIn("not a prefix", result.problems[0])
+        with mock.patch.object(search, "iter_discover", return_value=[]):
+            read = search.read_session("claude", "s1")
+        self.assertEqual(read["origin"], "live")
+        self.assertIn("rewritten", read["content"])
+
+    def test_a_failing_newest_session_does_not_stall_older_ones(self):
+        newest = make_claude(self.claude, "proj-a", "new", "quartz newest", "answer", days=0.5)
+        for n in range(3):
+            make_claude(self.claude, "proj-a", f"old{n}", f"quartz old {n}", "answer", days=5 + n)
+        self.sync(providers=["claude"])
+        newest.write_text("something else entirely, longer than before " * 20)  # a conflict from now on
+        make_claude(self.claude, "proj-a", "fresh", "quartz fresh", "answer", days=0.1)
+        steps = [self.sync(budget=1e-9) for _ in range(3)]
+        self.assertGreaterEqual(sum(step.copied for step in steps), 1)
+        found = archive_index.search_index(self.default_root, ["fresh"])
+        self.assertEqual([h["session_id"] for h in found["results"]], ["fresh"])
+
+    def test_the_manifest_remembers_a_file_that_was_already_archived(self):
+        path = make_claude(self.claude, "proj-a", "s1", "quartz question", "answer")
+        dest = self.default_root / "raw" / "desk" / "claude" / "proj-a" / "s1.jsonl"
+        archive.init_archive(self.default_root)
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(path.read_bytes())  # copied by an earlier version or by hand: no manifest entry
+        self.assertEqual(self.sync().copied, 0)
+        with mock.patch.object(archive, "sha256_file", wraps=archive.sha256_file) as hashed:
+            self.sync()
+            self.assertEqual(hashed.call_count, 0)
+        self.assertEqual(archive.verify(self.default_root)["unmanifested"], 0)
+
+    def test_any_failure_inside_a_sync_degrades_to_a_live_scan(self):
+        make_claude(self.claude, "proj-a", "s1", "quartz question", "answer")
+        live = [_live_item("s1", "Live one", "quartz")]
+        with mock.patch.object(archive_sync, "ingest_units", side_effect=AttributeError("odd manifest")), \
+                mock.patch.object(search, "iter_discover", return_value=live):
+            result = search.search_history("quartz")
+        self.assertEqual({h["origin"] for h in result["results"]}, {"live"})
+        self.assertIn("odd manifest", result["archive"]["sync"]["message"])
+
+    def test_a_volume_that_disappears_mid_sync_is_not_written_to(self):
+        import shutil
+
+        for n in range(3):
+            make_claude(self.claude, "proj-a", f"s{n}", f"quartz topic {n}", "answer")
+        real = archive._ingest_file
+        calls = []
+
+        def unmount_after_first(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if not calls:
+                shutil.rmtree(self.default_root)
+                self.default_root.mkdir()  # the empty mount point
+            calls.append(1)
+            return result
+
+        with mock.patch.object(archive, "_ingest_file", side_effect=unmount_after_first):
+            result = archive_sync.sync_archive(cooldown=0)
+        self.assertEqual(result.status, "error")
+        self.assertIn("no longer available", result.message)
+        self.assertEqual(list(self.default_root.iterdir()), [])
 
 
 class CooldownTests(SyncWorkspace):
@@ -280,6 +384,13 @@ class CooldownTests(SyncWorkspace):
         os.environ[archive_sync.COOLDOWN_ENV] = "0"
         result, _ = self.search()
         self.assertEqual(self.ids(result), {"s1", "s2"})
+
+    def test_each_host_has_its_own_cooldown_in_a_shared_archive(self):
+        make_claude(self.claude, "proj-a", "s1", "quartz one", "answer")
+        self.assertEqual(archive_sync.sync_archive(host="one", cooldown=WINDOW).status, "synced")
+        self.assertEqual(archive_sync.sync_archive(host="two", cooldown=WINDOW).status, "synced")
+        self.assertEqual(archive_sync.sync_archive(host="one", cooldown=WINDOW).status, "cooldown")
+        self.assertEqual(archive_sync.sync_archive(host="two", cooldown=WINDOW).status, "cooldown")
 
     def test_force_ignores_the_cooldown_and_a_failure_is_not_retried_inside_it(self):
         make_claude(self.claude, "proj-a", "s1", "quartz one", "answer")
@@ -455,6 +566,13 @@ class CliTests(SyncWorkspace):
         self.assertIn("quartz one", out)
         self.assertEqual(run_cli("stats")[0], 0)
         self.assertEqual(run_cli("verify")[0], 0)
+
+    def test_a_permission_error_is_a_message_not_a_traceback(self):
+        with mock.patch.object(archive_cli, "stats", side_effect=PermissionError("read-only volume")):
+            archive.init_archive(self.default_root)
+            code, _, err = run_cli("stats")
+        self.assertEqual(code, 1)
+        self.assertIn("read-only volume", err)
 
     def test_sync_into_a_missing_configured_folder_needs_init(self):
         target = Path(self._tmp.name) / "wanted"

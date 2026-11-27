@@ -10,7 +10,7 @@ index, so it is built to be cheap when nothing changed and bounded when a lot di
   calls syncs once;
 * a lock file lets one process sync at a time; a caller that finds it held reads
   the archive as it stands instead of waiting;
-* a time budget (default 10 seconds, `CHAT_EXPORTER_SYNC_BUDGET`) bounds how long
+* a time budget (default 5 seconds, `CHAT_EXPORTER_SYNC_BUDGET`) bounds how long
   a read can be held up. Newest sessions go first, a run that hits the budget
   reports itself incomplete, and the next call carries on. While the archive is
   incomplete, readers also scan the live stores, so nothing is missing from results.
@@ -19,7 +19,6 @@ index, so it is built to be cheap when nothing changed and bounded when a lot di
 from __future__ import annotations
 
 import os
-import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,7 +46,7 @@ from .archive_index import build_index
 COOLDOWN_ENV = "CHAT_EXPORTER_SYNC_COOLDOWN"
 BUDGET_ENV = "CHAT_EXPORTER_SYNC_BUDGET"
 DEFAULT_COOLDOWN = 60.0
-DEFAULT_BUDGET = 10.0
+DEFAULT_BUDGET = 5.0
 # Share of the budget the copy phase may use before indexing gets the rest.
 _COPY_SHARE = 0.5
 
@@ -71,7 +70,8 @@ class SyncResult:
     copied: int = 0            # session files newly copied or grown
     indexed: int = 0           # session files parsed into the index
     unchanged: int = 0         # session files already current
-    remaining: int = 0         # sessions not yet copied when the budget ran out
+    remaining: int = 0         # sessions not yet copied or indexed when the budget ran out
+    unarchived: int = 0        # files that could not be copied (unreadable, or rewritten rather than appended to)
     problems: list[str] = field(default_factory=list)
     seconds: float = 0.0
 
@@ -84,6 +84,8 @@ class SyncResult:
                         seconds=round(self.seconds, 2))
             if self.remaining:
                 data["remaining"] = self.remaining
+            if self.unarchived:
+                data["unarchived"] = self.unarchived
         if self.problems:
             data["problems"] = self.problems[:10]
             data["problem_count"] = len(self.problems)
@@ -159,25 +161,27 @@ def sync_archive(
                 return SyncResult("unavailable", message=(
                     f"{root} is not an archive (is its volume mounted?); nothing was written there."))
             init_archive(root)
-        if not force and _skip(read_sync_state(root), stamp, cooldown, host):
-            return _skipped(read_sync_state(root))
+        if not force and _skip(read_sync_state(root, host), stamp, cooldown, host):
+            return _skipped(read_sync_state(root, host))
         try:
             with archive_lock(root, wait=wait):
-                state = read_sync_state(root)
+                state = read_sync_state(root, host)
                 if not force and _skip(state, stamp, cooldown, host):  # another process just finished
                     return _skipped(state)
                 result = _sync_locked(root, host, roots or {}, chosen, state, budget, started, stamp, progress)
         except ArchiveBusy:
-            state = read_sync_state(root)
+            state = read_sync_state(root, host)
             return SyncResult("busy", complete=bool(state.get("complete")),
                               message="Another process is updating the archive; reading it as it stands.")
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+    except Exception as exc:  # whatever went wrong, readers must still get an answer
         message = f"The archive could not be updated: {exc}"
         try:  # remember the failure so the next calls inside the cooldown do not all retry it
             if is_archive(root):
-                write_sync_state(root, {"format": 1, "host": host, "status": "error", "complete": False,
-                                        "index_pending": True, "last_sync": stamp, "message": message})
-        except OSError:
+                with archive_lock(root, wait=0):
+                    write_sync_state(root, host, {
+                        "format": 1, "host": host, "status": "error", "complete": False,
+                        "index_pending": True, "last_sync": stamp, "message": message})
+        except (OSError, ArchiveBusy):
             pass
         return SyncResult("error", message=message, seconds=time.monotonic() - started)
     result.seconds = time.monotonic() - started
@@ -194,7 +198,7 @@ def _sync_locked(
     index_exists = (root / INDEX_NAME).is_file()
     # Set before any work, cleared only by a run that finishes: a crash between
     # copying and indexing leaves it set, and the next run indexes everything.
-    write_sync_state(root, {**state, "status": "running", "complete": False, "index_pending": True})
+    write_sync_state(root, host, {**state, "status": "running", "complete": False, "index_pending": True})
 
     result = SyncResult("synced")
     touched: list[str] = []
@@ -205,6 +209,7 @@ def _sync_locked(
             units = _units_newest_first(provider, store_roots)
         except OSError as exc:
             result.problems.append(f"{provider}: {exc}")
+            result.unarchived += 1
             continue
         stop = (lambda: time.monotonic() > copy_deadline) if copy_deadline else None
         done = ingest_units(root, host, provider, units, stop=stop)
@@ -221,6 +226,7 @@ def _sync_locked(
                     result.remaining += 1  # being written right now; the next run takes it
                 else:
                     result.problems.append(f"{provider}/{item.rel}: {item.status} {item.detail}".strip())
+                    result.unarchived += 1
         if changed:
             touched.append(provider)
 
@@ -238,12 +244,18 @@ def _sync_locked(
         index_stopped = False
 
     unfinished = bool(result.remaining) or index_stopped
-    result.complete = not unfinished
+    # Files the archive cannot hold leave it incomplete too, so the live stores are scanned
+    # as well; unlike an unfinished build that is not retried before the cooldown is over.
+    result.complete = not (unfinished or result.unarchived)
     result.status = "partial" if unfinished else "synced"
     if unfinished:
         result.message = ("The archive is still being built; results also scan the live stores until "
                           "it is complete. Run `chat-exporter archive sync` to finish it now.")
-    write_sync_state(root, {
+    elif result.unarchived:
+        result.message = (f"{result.unarchived} session file(s) could not be archived (unreadable, or "
+                          "rewritten instead of appended to), so the live stores are scanned too. "
+                          "`chat-exporter archive sync` lists them.")
+    write_sync_state(root, host, {
         "format": 1, "host": host, "status": result.status, "complete": result.complete,
         "index_pending": unfinished, "last_sync": stamp, "message": result.message,
         "copied": result.copied, "indexed": result.indexed, "problems": len(result.problems),

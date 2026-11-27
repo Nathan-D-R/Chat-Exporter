@@ -284,7 +284,7 @@ stores, a manifest of checksums, and a search index:
   raw/<host>/<source>/...         raw files, laid out like the provider's own store
   manifest/<host>/<source>.json   sha256, size and mtime of every file copied in
   index.sqlite                    derived full-text index; rebuildable from raw/
-  sync.json, sync.lock            sync state and writer lock
+  sync-<host>.json, sync.lock     per-host sync state and the writer lock
 ```
 
 `<source>` is a provider name, and its folder mirrors that provider's store root
@@ -302,7 +302,7 @@ are indexed like ingested ones.
 | `CHAT_EXPORTER_ARCHIVE=off` or `--no-archive` | No archive: searches and reads scan the live stores, as before. (`off`, `none`, `no`, `false`, `0` and `disabled` all work; `--no-archive` is on `archive search` and `archive read`.) |
 | `CHAT_EXPORTER_HOST` | This machine's host name inside the archive (default: the machine's hostname). |
 | `CHAT_EXPORTER_SYNC_COOLDOWN` | Seconds between automatic syncs (default 60; 0 syncs on every call). |
-| `CHAT_EXPORTER_SYNC_BUDGET` | Seconds an automatic sync may take before it stops and carries on next time (default 10; 0 for no limit). |
+| `CHAT_EXPORTER_SYNC_BUDGET` | Seconds an automatic sync may take before it stops and carries on next time (default 5; 0 for no limit). |
 
 To move the archive, move the folder and point `CHAT_EXPORTER_ARCHIVE` at its
 new place. Only the default location is ever created on demand. A folder you
@@ -329,11 +329,14 @@ the archive is brought up to date:
   `--no-archive`) scans the live stores directly.
 - One process syncs at a time (a lock file in the archive). A call that finds it
   taken reads the archive as it stands, and the manual write commands wait for it.
-- A sync stops after the time budget (10 seconds), newest sessions first, so the
+- A sync stops after the time budget (5 seconds), newest sessions first, so the
   first run on a large history does not hold a search up. Until the archive is
   complete, results also scan the live stores and say so; each call carries on from
   where the last stopped. Run `chat-exporter archive sync` once to build it in one go,
   with progress on stderr.
+- A file the archive cannot hold (unreadable, or rewritten by its client instead
+  of appended to, so replacing the archived copy would lose text) is reported, and
+  while one exists the live stores are scanned too. `archive sync` lists them.
 - The archive keeps what it has copied. A session deleted from a client stays
   archived. If a sync fails (disk full, permissions), reads fall back to the live
   stores, the response says why, and the failure is not retried until the cooldown

@@ -147,7 +147,7 @@ def build_index(
     With a `deadline` (a time.monotonic() value) the newest sessions of each
     source are indexed first and the run ends early once it passes, reporting
     `stopped`; what was left is picked up by the next call. At least one
-    session is always indexed."""
+    session per source is always indexed (one that cannot be read does not count)."""
     require_archive(root, write=False)  # never create an index in a bare or unmounted folder
     path = index_path(root)
     wanted_hosts, wanted_sources = set(hosts or ()), set(sources or ())
@@ -248,12 +248,14 @@ def _index_source(
             else:
                 pending.append((newest, relpath, sig, path))
         pending.sort(reverse=True)
-        for position, (_, relpath, sig, path) in enumerate(pending):
-            if deadline is not None and position and time.monotonic() > deadline:
+        succeeded = 0
+        for _, relpath, sig, path in pending:
+            if deadline is not None and succeeded and time.monotonic() > deadline:
                 report["stopped"] = True
                 return  # the rest waits for the next run; nothing is dropped from the index
             try:
                 refresh(relpath, sig, [(parser.parse(path), path.stem)])
+                succeeded += 1
             except Exception as exc:
                 report["errors"].append(f"{host}/{source}/{relpath}: {exc}")
     for relpath in set(known) - seen:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -200,9 +201,11 @@ def _run_sync(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     else:
         print(f"Archive {root}, host {host}: {result.copied} file(s) copied or updated, {result.indexed} "
               f"session file(s) indexed, {result.unchanged} unchanged, in {result.seconds:.1f}s.")
-        if not result.complete:
-            print(f"  Stopped at the time limit with {result.remaining} session(s) still to copy or index; "
+        if result.remaining:
+            print(f"  {result.remaining} session(s) still to copy or index (time limit, or files in use); "
                   "run it again to continue.")
+        elif not result.complete:
+            print(f"  {result.unarchived} file(s) could not be archived; see below.")
         for problem in result.problems[:20]:
             print(f"  problem: {problem}")
     return 1 if result.problems else 0
@@ -362,7 +365,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         return _COMMANDS[args.command](parser, args)
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     except BrokenPipeError:
