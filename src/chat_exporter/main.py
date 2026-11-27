@@ -215,6 +215,10 @@ def _run_export_parquet(
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "archive":
+        from .archive_cli import main as archive_main
+
+        sys.exit(archive_main(sys.argv[2:]))
     parser = _build_parser()
     args = parser.parse_args()
     if args.min_messages < 0:

@@ -2,7 +2,8 @@
 
 Export local AI coding chat sessions to structured Markdown files, organized by
 provider and workspace, to Parquet tables for analysis, and to a read-only MCP
-server that searches past chats.
+server that searches past chats. An optional archive keeps raw copies of old
+chats, with a search index, so they can leave the live stores and stay findable.
 
 The Python distribution and command are named `chat-exporter`.
 
@@ -164,8 +165,9 @@ omitted.
 tooling: every field above, plus tool call IDs, canonical tool names,
 per-call error flags, and raw timing values.
 
-The exporter opens source stores read-only. It writes only beneath the selected
-output directory.
+Exporting opens source stores read-only and writes only beneath the selected
+output directory. Only `archive ingest` and `archive retain --delete` write to
+the archive, and only `retain --delete` removes anything from a live store.
 
 ## Parquet output
 
@@ -233,6 +235,19 @@ pages, each part marked, so `page` reaches all of it. Turn numbers are the same
 at every detail level (a background-task notification joins the turn before it). The result reports `truncated`, `page` and `pages`. Each
 `search_chat_history` result carries `last_activity_at` and `turns`.
 
+With an archive configured (see below), both tools also cover it. Each search
+result carries `host` and `origin` (`live` or `archive`), and the response has an
+`archive` entry with its `status`: `ok`, `not_configured`, `no_index` (raw files
+but no index yet) or `unavailable` (configured but the folder is not there, for
+example an unmounted volume; the response says live stores only were searched, so
+an empty result is not mistaken for "never discussed"). Optional `host` restricts a
+search or a read to one machine's archived chats, and `include_archive=false`
+searches the live stores only. A relevance search alternates between live and
+archive hits, because their scores are not comparable; `sort_by="recent"` merges
+them by date. `read_chat_session` reads the live store first, then the archive
+(the result's `origin` and `host` say which); an archived copy of a session that
+is also still live is not listed twice.
+
 The server searches all supported providers by default. Restrict a search with
 provider names (`copilot`, `copilot-cli`, `copilot-desktop`, `claude`, `codex`,
 `agy`, or `opencode`) or a workspace substring. Use `recent_days` to restrict results to
@@ -240,6 +255,84 @@ sessions created in the last N days. Omit the query to browse the most recent
 sessions, with `limit` controlling how many are returned; use `sort_by="recent"`
 to order a matching query by recency instead of relevance. All operations are
 read-only.
+
+## Archive
+
+An archive is a folder (typically on an encrypted volume) holding raw copies of
+chat stores, a manifest of checksums, and a search index:
+
+```text
+<archive>/
+  archive.json                    format marker
+  raw/<host>/<source>/...         raw files, laid out like the provider's own store
+  manifest/<host>/<source>.json   sha256, size and mtime of every file copied in
+  index.sqlite                    derived full-text index; rebuildable from raw/
+```
+
+`<source>` is a provider name, and its folder mirrors that provider's store root
+(`claude/<project>/<id>.jsonl`, `codex/2026/01/02/rollout-....jsonl`, ...), so it
+can also be given to `--root NAME=PATH`. A source folder holding a whole copied
+home folder (`claude/.claude/projects/...`) is read too. Stores staged by hand
+are indexed like ingested ones.
+
+**Configuring the root.** Pass `--archive PATH` to any `archive` command, or set
+`CHAT_EXPORTER_ARCHIVE` (this is also how the MCP server finds it: put the
+variable in the server's environment). `CHAT_EXPORTER_HOST` sets this machine's
+host name for the archive; it defaults to the machine's hostname. Commands that
+write refuse a folder that is not already an archive (no `archive.json`, `raw/`
+or `index.sqlite`), so an unmounted volume's empty mount point is never written
+to; pass `--init` to start a new archive.
+
+```bash
+# Copy this machine's live Claude, Codex and Copilot stores in (verified by
+# checksum; repeatable; never deletes anything). --dry-run lists what would copy.
+chat-exporter archive ingest --archive <ARCHIVE> --init
+
+# Build or update the search index (--rebuild starts over; --with-tools also
+# indexes tool output, which makes the index much larger)
+chat-exporter archive index --archive <ARCHIVE>
+
+# Search; all words must appear, a word matches as a prefix
+chat-exporter archive search --archive <ARCHIVE> ledger rounding --provider codex --since 2026-01-01
+chat-exporter archive search --archive <ARCHIVE> --with-live --json "release notes"
+
+# Read one archived session (same detail and paging options as the MCP tool)
+chat-exporter archive read claude <SESSION_ID> --archive <ARCHIVE> --detail standard
+
+chat-exporter archive stats --archive <ARCHIVE>
+chat-exporter archive verify --archive <ARCHIVE>    # re-hash raw files against the manifest
+```
+
+`ingest` copies the file-based stores (`claude`, `codex`, `copilot`,
+`copilot-cli`, `copilot-desktop`) from their default locations or `--root`. A
+session's companion files travel with it (a Claude session's folder of subagent
+transcripts and saved tool results; a Copilot CLI session's folder). If an
+archived copy differs from the live file, the live file replaces it only when it
+is at least as large; a smaller live file is reported as a conflict and the
+archive is left alone. `--json` lists every live file now safely archived. The
+database-backed stores (`agy`, `opencode`) are not copied by `ingest`; place a
+copy under `raw/<host>/<source>/` and `archive index` reads it.
+
+### Retention
+
+`retain` moves old sessions out of the live stores. It is manual (no timer) and a
+dry run unless `--delete` is given:
+
+```bash
+chat-exporter archive retain --archive <ARCHIVE>                    # what would move
+chat-exporter archive retain --archive <ARCHIVE> --older-than-days 30 --list
+chat-exporter archive retain --archive <ARCHIVE> --delete          # do it
+```
+
+It covers `claude`, `codex` and `copilot` (the VS Code extension), and only
+sessions whose newest file is older than `--older-than-days` (default 14) and
+more than an hour old, so a recently modified or active session is skipped. With
+`--delete`, each eligible session is copied and checksum-verified, the index is
+updated (a failure stops before anything is removed), and then a live file is
+removed only if it still has the size, modification time and sha256 it had when
+it was copied and matches the archived copy. Anything that fails a check is kept
+and reported; the exit status is non-zero if any session was kept or any error
+occurred. Resuming a removed session in its client no longer works.
 
 ## Copilot editor support
 

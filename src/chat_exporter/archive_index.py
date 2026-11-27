@@ -1,0 +1,363 @@
+"""SQLite full-text index over an archive's raw stores.
+
+The index is derived data: `build_index(..., rebuild=True)` recreates it from
+raw/ alone. It holds one row per session and an FTS5 table of the session's
+user and assistant prose (and, if asked, tool output).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable
+
+from .archive import (
+    BULK_PROVIDERS,
+    FORMAT_VERSION,
+    INDEX_NAME,
+    StoreParser,
+    iter_units,
+    require_archive,
+    resolve_root,
+)
+from .parser import ChatSession
+from .providers import PROVIDERS
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS files (
+    host TEXT, source TEXT, relpath TEXT, sig TEXT,
+    PRIMARY KEY (host, source, relpath)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY,
+    host TEXT NOT NULL, source TEXT NOT NULL, provider TEXT NOT NULL,
+    workspace TEXT, session_id TEXT NOT NULL, title TEXT,
+    created_ms INTEGER, last_activity_ms INTEGER, turns INTEGER,
+    relpath TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS sessions_key ON sessions (host, source, relpath, session_id);
+CREATE INDEX IF NOT EXISTS sessions_lookup ON sessions (provider, session_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(
+    title, workspace, body, tools, tokenize = 'unicode61 remove_diacritics 2'
+);
+"""
+_TOOL_TEXT_LIMIT = 2_000
+_PROSE_COLUMNS = "{title workspace body}"
+
+
+def index_path(root: Path) -> Path:
+    return root / INDEX_NAME
+
+
+def _connect(root: Path, *, create: bool) -> sqlite3.Connection:
+    path = index_path(root)
+    if not create and not path.is_file():
+        raise FileNotFoundError(f"no search index at {path}; run `chat-exporter archive index`")
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.executescript(_SCHEMA)
+    return db
+
+
+def _meta(db: sqlite3.Connection, key: str) -> str | None:
+    row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _set_meta(db: sqlite3.Connection, key: str, value: str) -> None:
+    db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+
+
+def _texts(session: ChatSession, with_tools: bool) -> tuple[str, str]:
+    # Imported here because search imports this module.
+    from .search import _sections
+
+    prose: list[str] = []
+    tools: list[str] = []
+    for label, text in _sections(session, with_tools):
+        if label.endswith(("user", "assistant")):
+            prose.append(text)
+        elif label.endswith("tool"):
+            tools.append(text[:_TOOL_TEXT_LIMIT])
+    return "\n".join(prose), "\n".join(tools)
+
+
+def _drop_file(db: sqlite3.Connection, host: str, source: str, relpath: str) -> None:
+    ids = [r[0] for r in db.execute(
+        "SELECT id FROM sessions WHERE host = ? AND source = ? AND relpath = ?", (host, source, relpath))]
+    db.executemany("DELETE FROM chat_fts WHERE rowid = ?", [(i,) for i in ids])
+    db.execute("DELETE FROM sessions WHERE host = ? AND source = ? AND relpath = ?", (host, source, relpath))
+    db.execute("DELETE FROM files WHERE host = ? AND source = ? AND relpath = ?", (host, source, relpath))
+
+
+def _drop_source(db: sqlite3.Connection, host: str, source: str) -> None:
+    ids = [r[0] for r in db.execute("SELECT id FROM sessions WHERE host = ? AND source = ?", (host, source))]
+    db.executemany("DELETE FROM chat_fts WHERE rowid = ?", [(i,) for i in ids])
+    db.execute("DELETE FROM sessions WHERE host = ? AND source = ?", (host, source))
+    db.execute("DELETE FROM files WHERE host = ? AND source = ?", (host, source))
+
+
+def _add_session(
+    db: sqlite3.Connection, host: str, source: str, relpath: str,
+    session: ChatSession, fallback_id: str, with_tools: bool,
+) -> None:
+    session_id = session.session_id or fallback_id
+    body, tools = _texts(session, with_tools)
+    cursor = db.execute(
+        "INSERT OR IGNORE INTO sessions (host, source, provider, workspace, session_id, title,"
+        " created_ms, last_activity_ms, turns, relpath) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (host, source, source, session.workspace, session_id, session.title, session.created_ms,
+         session.last_activity_ms, session.turn_count, relpath),
+    )
+    if cursor.rowcount == 0:  # the same session twice in one file
+        return
+    db.execute(
+        "INSERT INTO chat_fts (rowid, title, workspace, body, tools) VALUES (?,?,?,?,?)",
+        (cursor.lastrowid, session.title, session.workspace, body, tools if with_tools else ""),
+    )
+
+
+def _bulk_signature(directory: Path) -> str:
+    count = size = newest = 0
+    for path in directory.rglob("*"):
+        if path.is_file():
+            st = path.stat()
+            count, size, newest = count + 1, size + st.st_size, max(newest, st.st_mtime_ns)
+    return f"{count}:{size}:{newest}"
+
+
+def build_index(
+    root: Path,
+    *,
+    hosts: Iterable[str] | None = None,
+    sources: Iterable[str] | None = None,
+    rebuild: bool = False,
+    with_tools: bool | None = None,
+) -> dict[str, object]:
+    """Index every session under raw/. Unchanged files are skipped; files that
+    left raw/ are removed from the index. `rebuild` starts the index over, and
+    so does changing `with_tools` (whether tool output is indexed)."""
+    require_archive(root, write=False)  # never create an index in a bare or unmounted folder
+    path = index_path(root)
+    wanted_hosts, wanted_sources = set(hosts or ()), set(sources or ())
+    if path.exists():
+        with closing(_connect(root, create=True)) as db:
+            stored = _meta(db, "with_tools") == "1"
+        if rebuild or (with_tools is not None and with_tools != stored):
+            if wanted_hosts or wanted_sources:
+                raise ValueError("a rebuild covers the whole archive; drop the host/source filters")
+            path.unlink()
+    report = {"indexed": 0, "unchanged": 0, "removed": 0, "empty": 0, "errors": [], "unknown_sources": []}
+    with closing(_connect(root, create=True)) as db:
+        if with_tools is None:
+            with_tools = _meta(db, "with_tools") == "1"
+        _set_meta(db, "format", str(FORMAT_VERSION))
+        _set_meta(db, "with_tools", "1" if with_tools else "0")
+        raw = root / "raw"
+        host_dirs = sorted(p for p in raw.iterdir() if p.is_dir()) if raw.is_dir() else []
+        for host_dir in host_dirs:
+            if wanted_hosts and host_dir.name not in wanted_hosts:
+                continue
+            for src_dir in sorted(p for p in host_dir.iterdir() if p.is_dir()):
+                if wanted_sources and src_dir.name not in wanted_sources:
+                    continue
+                if src_dir.name not in PROVIDERS:
+                    report["unknown_sources"].append(f"{host_dir.name}/{src_dir.name}")
+                    continue
+                _index_source(db, host_dir.name, src_dir, with_tools, report)
+                db.commit()
+        _set_meta(db, "built_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        db.commit()
+    return report
+
+
+def _index_source(db: sqlite3.Connection, host: str, src_dir: Path, with_tools: bool, report: dict) -> None:
+    source = src_dir.name
+    known = {r[0]: r[1] for r in db.execute(
+        "SELECT relpath, sig FROM files WHERE host = ? AND source = ?", (host, source))}
+    seen: set[str] = set()
+    store = resolve_root(source, src_dir)
+    parser = StoreParser(source, store)
+
+    def refresh(relpath: str, sig: str, sessions: list[tuple[ChatSession | None, str]]) -> None:
+        _drop_file(db, host, source, relpath)
+        for session, fallback in sessions:
+            if session is not None:
+                _add_session(db, host, source, relpath, session, fallback, with_tools)
+        db.execute("INSERT OR REPLACE INTO files (host, source, relpath, sig) VALUES (?,?,?,?)",
+                   (host, source, relpath, sig))
+        report["indexed" if any(s for s, _ in sessions) else "empty"] += 1
+
+    if source in BULK_PROVIDERS:
+        seen.add("*")
+        sig = _bulk_signature(src_dir)
+        if known.get("*") == sig:
+            report["unchanged"] += 1
+        else:
+            try:
+                found = [(p, s) for p, s in parser.bulk()]
+            except Exception as exc:  # a damaged database should not stop the rest
+                report["errors"].append(f"{host}/{source}: {exc}")
+            else:
+                _drop_source(db, host, source)
+                for path, session in found:
+                    if session is not None:
+                        _add_session(db, host, source, path.relative_to(src_dir).as_posix(),
+                                     session, path.stem, with_tools)
+                db.execute("INSERT OR REPLACE INTO files (host, source, relpath, sig) VALUES (?,?,?,?)",
+                           (host, source, "*", sig))
+                report["indexed"] += 1
+    else:
+        for unit in iter_units(source, store):
+            path = unit.primary[0]
+            relpath = path.relative_to(src_dir).as_posix()
+            seen.add(relpath)
+            try:
+                st = path.stat()
+                sig = f"{st.st_size}:{st.st_mtime_ns}"
+                if known.get(relpath) == sig:
+                    report["unchanged"] += 1
+                    continue
+                refresh(relpath, sig, [(parser.parse(path), path.stem)])
+            except Exception as exc:
+                report["errors"].append(f"{host}/{source}/{relpath}: {exc}")
+    for relpath in set(known) - seen:
+        _drop_file(db, host, source, relpath)
+        report["removed"] += 1
+
+
+# ---------------------------------------------------------------------------
+# Search and lookup
+# ---------------------------------------------------------------------------
+
+def _iso(ms: int | None) -> str | None:
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat() if ms else None
+
+
+def _match_expression(terms: list[str], include_tool_output: bool) -> str:
+    # Every term must appear (any column); a trailing * lets a term match as a prefix.
+    phrase = " ".join('"' + term.replace('"', '""') + '"*' for term in terms)
+    return phrase if include_tool_output else f"{_PROSE_COLUMNS} : ({phrase})"
+
+
+def index_info(root: Path) -> dict[str, object]:
+    with closing(_connect(root, create=False)) as db:
+        return {
+            "built_at": _meta(db, "built_at"),
+            "tool_output_indexed": _meta(db, "with_tools") == "1",
+            "sessions": db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
+        }
+
+
+def search_index(
+    root: Path,
+    terms: list[str],
+    *,
+    providers: Iterable[str] | None = None,
+    workspace: str | None = None,
+    host: str | None = None,
+    limit: int = 10,
+    include_tool_output: bool = False,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+    sort_by: str = "relevance",
+) -> dict[str, object]:
+    """Search the index. Returns hit dicts plus how many sessions were searched and matched."""
+    where, args = ["1=1"], []
+    chosen = list(providers or ())
+    if chosen:
+        where.append(f"s.provider IN ({','.join('?' * len(chosen))})")
+        args += chosen
+    if workspace:
+        where.append("instr(lower(s.workspace), lower(?)) > 0")
+        args.append(workspace)
+    if host:
+        where.append("s.host = ?")
+        args.append(host)
+    if since_ms is not None:
+        where.append("s.created_ms >= ?")
+        args.append(since_ms)
+    if until_ms is not None:
+        where.append("s.created_ms <= ?")
+        args.append(until_ms)
+    clause = " AND ".join(where)
+    with closing(_connect(root, create=False)) as db:
+        searched = db.execute(f"SELECT COUNT(*) FROM sessions s WHERE {clause}", args).fetchone()[0]
+        if terms:
+            match = _match_expression(terms, include_tool_output)
+            order = "s.created_ms DESC" if sort_by == "recent" else "score ASC, s.created_ms DESC"
+            sql = (
+                "SELECT s.*, bm25(chat_fts, 8.0, 2.0, 1.0, 1.0) AS score,"
+                " snippet(chat_fts, -1, '', '', ' ... ', 40) AS snip"
+                " FROM chat_fts JOIN sessions s ON s.id = chat_fts.rowid"
+                f" WHERE chat_fts MATCH ? AND {clause} ORDER BY {order} LIMIT ?"
+            )
+            try:
+                rows = db.execute(sql, [match, *args, limit]).fetchall()
+                matching = db.execute(
+                    "SELECT COUNT(*) FROM chat_fts JOIN sessions s ON s.id = chat_fts.rowid"
+                    f" WHERE chat_fts MATCH ? AND {clause}", [match, *args]).fetchone()[0]
+            except sqlite3.OperationalError as exc:
+                raise ValueError(f"could not run that query against the archive index: {exc}") from exc
+        else:
+            rows = db.execute(
+                f"SELECT s.*, 0 AS score, '' AS snip FROM sessions s WHERE {clause}"
+                " ORDER BY s.created_ms DESC LIMIT ?", [*args, limit]).fetchall()
+            matching = searched
+    hits = [{
+        "provider": r["provider"], "workspace": r["workspace"], "session_id": r["session_id"],
+        "title": r["title"], "created_at": _iso(r["created_ms"]),
+        "matched_in": "archive" if terms else "",
+        "snippet": " ".join((r["snip"] or "").split()),
+        "score": round(-r["score"], 3) if terms else 0,
+        "last_activity_at": _iso(r["last_activity_ms"]), "turns": r["turns"],
+        "host": r["host"], "origin": "archive",
+        "raw_path": f"{r['host']}/{r['source']}/{r['relpath']}",
+        "created_ms": r["created_ms"],
+    } for r in rows]
+    return {"results": hits, "searched_sessions": searched, "matching_sessions": matching}
+
+
+def find_sessions(
+    root: Path, provider: str, session_id: str, *, host: str | None = None, workspace: str | None = None,
+) -> list[sqlite3.Row]:
+    """Archived rows for one session, most recently active first."""
+    sql = "SELECT * FROM sessions WHERE provider = ? AND session_id = ?"
+    args: list[object] = [provider, session_id]
+    if host:
+        sql += " AND host = ?"
+        args.append(host)
+    if workspace:
+        sql += " AND instr(lower(workspace), lower(?)) > 0"
+        args.append(workspace)
+    with closing(_connect(root, create=False)) as db:
+        return db.execute(sql + " ORDER BY last_activity_ms DESC, created_ms DESC", args).fetchall()
+
+
+def load_session(root: Path, row: sqlite3.Row) -> ChatSession | None:
+    """Parse the archived file behind an index row."""
+    src_dir = root / "raw" / row["host"] / row["source"]
+    parser = StoreParser(row["source"], resolve_root(row["source"], src_dir))
+    path = src_dir / row["relpath"]
+    if row["source"] in BULK_PROVIDERS:
+        for found, session in parser.bulk():
+            if found == path and session is not None and (session.session_id or found.stem) == row["session_id"]:
+                return session
+        return None
+    return parser.parse(path)
+
+
+def stats(root: Path) -> dict[str, object]:
+    with closing(_connect(root, create=False)) as db:
+        rows = db.execute(
+            "SELECT host, source, COUNT(*) AS sessions, MIN(created_ms) AS first, MAX(created_ms) AS last,"
+            " SUM(turns) AS turns FROM sessions GROUP BY host, source ORDER BY host, source").fetchall()
+        return {
+            **index_info(root),
+            "by_source": [{"host": r["host"], "source": r["source"], "sessions": r["sessions"],
+                           "turns": r["turns"], "first_created": _iso(r["first"]),
+                           "last_created": _iso(r["last"])} for r in rows],
+        }

@@ -19,7 +19,13 @@ mcp = FastMCP(
         "Copilot CLI, Claude Code, Codex, AGY, and OpenCode. Use search_chat_history "
         "first with distinctive words from the user's question, then use "
         "read_chat_session to inspect a matching transcript. Searches read the "
-        "current local stores directly and are read-only. Results are bounded. "
+        "current local stores directly and are read-only. When an archive of older "
+        "chats is configured (CHAT_EXPORTER_ARCHIVE) and its volume is mounted, the "
+        "same calls also cover it: every result says its host and origin (\"live\" "
+        "or \"archive\"), and the response's \"archive\" entry says whether the "
+        "archive was searched or why not. If it reports unavailable, say so rather "
+        "than treating a miss as proof that nothing was ever discussed. "
+        "Results are bounded. "
         "read_chat_session returns a condensed view by default (user prompts, "
         "assistant prose, one line per subagent or background-task result); "
         "detail=\"standard\" adds one line per tool call and detail=\"full\" "
@@ -44,6 +50,8 @@ def search_chat_history(
     include_tool_output: bool = False,
     recent_days: int | None = None,
     sort_by: Literal["relevance", "recent"] = "relevance",
+    host: str | None = None,
+    include_archive: bool = True,
 ) -> dict[str, Any]:
     """Search past local coding chats or browse recent sessions.
 
@@ -56,6 +64,13 @@ def search_chat_history(
     query to browse the most recent sessions; limit controls how many are
     returned. Set sort_by="recent" to order matching results by recency instead
     of relevance.
+
+    When an archive is configured and mounted, its sessions are searched too
+    and every result carries host and origin ("live" or "archive"); the
+    response's "archive" entry reports status (ok, unavailable, no_index or
+    not_configured). Set host to one machine's name to restrict results to it,
+    or include_archive=False to search the live stores only. Relevance results
+    alternate between live and archive hits.
     """
     return search_history(
         query,
@@ -65,6 +80,8 @@ def search_chat_history(
         include_tool_output=include_tool_output,
         recent_days=recent_days,
         sort_by=sort_by,
+        host=host,
+        include_archive=include_archive,
     )
 
 
@@ -81,8 +98,13 @@ def read_chat_session(
     detail: Literal["condensed", "standard", "full"] | None = None,
     from_end: bool = True,
     page: int = 0,
+    host: str | None = None,
 ) -> dict[str, Any]:
     """Read one matching chat transcript after search_chat_history identifies it.
+
+    Looks in the live stores, then in the archive when one is configured and
+    mounted (pass the host from the search result to go straight to that
+    machine's archived copy). The result's origin and host say where it came from.
 
     detail picks how much to show. "condensed" (default): user prompts and
     assistant prose plus one line per subagent or background-task result.
@@ -119,6 +141,7 @@ def read_chat_session(
         detail=detail,
         from_end=from_end,
         page=page,
+        host=host,
     )
 
 

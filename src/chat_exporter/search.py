@@ -5,8 +5,12 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
+from pathlib import Path
 from typing import Iterable, Literal
 
+from .archive import ArchiveStatus, archive_status, default_host
+from .archive_index import find_sessions, index_info, load_session, search_index
 from .parser import ChatSession
 from .providers import PROVIDERS, DiscoveredSession, iter_discover
 from .renderer import (
@@ -36,6 +40,8 @@ class SearchHit:
     score: int
     last_activity_at: str | None = None
     turns: int = 0
+    host: str = ""
+    origin: str = "live"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -155,6 +161,8 @@ def search_discovered(
     include_tool_output: bool = False,
     recent_days: int | None = None,
     sort_by: Literal["relevance", "recent"] = "relevance",
+    since_ms: int | None = None,
+    until_ms: int | None = None,
 ) -> dict[str, object]:
     """Search already discovered sessions without touching the source stores."""
     terms = _terms(query)
@@ -190,6 +198,10 @@ def search_discovered(
         if workspace and workspace.casefold() not in session.workspace.casefold():
             continue
         if cutoff_ms is not None and session.created_ms < cutoff_ms:
+            continue
+        if since_ms is not None and session.created_ms < since_ms:
+            continue
+        if until_ms is not None and session.created_ms > until_ms:
             continue
         scanned += 1
         if browse_recent:
@@ -243,6 +255,27 @@ def search_discovered(
     }
 
 
+def _created_key(hit: dict[str, object]) -> float:
+    try:
+        return datetime.fromisoformat(str(hit["created_at"])).timestamp()
+    except (KeyError, ValueError):
+        return 0.0
+
+
+def _merge_hits(
+    live: list[dict[str, object]], archived: list[dict[str, object]], limit: int, by_recency: bool,
+) -> list[dict[str, object]]:
+    """Live and archived hits in one list. Their scores are not comparable, so a
+    relevance search alternates between the two lists, each in its own order."""
+    if by_recency:
+        merged = sorted(live + archived, key=_created_key, reverse=True)
+    else:
+        merged = []
+        for pair in zip_longest(live, archived):
+            merged += [hit for hit in pair if hit is not None]
+    return merged[:limit]
+
+
 def search_history(
     query: str = "",
     *,
@@ -252,19 +285,68 @@ def search_history(
     include_tool_output: bool = False,
     recent_days: int | None = None,
     sort_by: Literal["relevance", "recent"] = "relevance",
+    host: str | None = None,
+    archive: str | Path | None = None,
+    include_archive: bool = True,
+    include_live: bool = True,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
 ) -> dict[str, object]:
-    """Discover current local stores and search their parsed sessions."""
+    """Search the current local stores and, when an archive is configured and
+    available, the archive. Every hit carries `host` and `origin` ("live" or
+    "archive"); `archive` in the response says whether the archive was searched."""
     selected = _validate_providers(providers)
-    response = search_discovered(
-        iter_discover(set(selected)),
-        query,
-        workspace=workspace,
-        limit=limit,
-        include_tool_output=include_tool_output,
-        recent_days=recent_days,
-        sort_by=sort_by,
+    local = default_host()
+    terms = _terms(query)
+    if not terms and query.strip():
+        raise ValueError("query must contain at least one searchable word")
+    if sort_by not in ("relevance", "recent"):
+        raise ValueError("sort_by must be 'relevance' or 'recent'")
+    status = archive_status(archive) if include_archive else ArchiveStatus("not_configured")
+    if include_live and (host is None or host == local):
+        response = search_discovered(
+            iter_discover(set(selected)), query, workspace=workspace, limit=limit,
+            include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
+            since_ms=since_ms, until_ms=until_ms,
+        )
+    else:
+        response = {"results": [], "searched_sessions": 0, "matching_sessions": 0, "source_errors": 0,
+                    "search_mode": sort_by if terms else "recent", "recent_days": recent_days}
+    live_hits = [{**hit, "host": local, "origin": "live"} for hit in response["results"]]
+    archived: list[dict[str, object]] = []
+    archive_info: dict[str, object] = status.as_dict()
+    if status.ok:
+        bounded = _bounded(limit, DEFAULT_LIMIT, MAX_LIMIT)
+        recent_ms = _recent_cutoff(recent_days)
+        floor = max((v for v in (since_ms, recent_ms) if v is not None), default=None)
+        found = search_index(
+            status.root, terms, providers=selected if providers else None, workspace=workspace,
+            host=host, limit=bounded * 2, include_tool_output=include_tool_output,
+            since_ms=floor, until_ms=until_ms, sort_by="recent" if not terms else sort_by,
+        )
+        live_ids = {(h["provider"], h["session_id"]) for h in live_hits}
+        for hit in found["results"]:
+            hit.pop("created_ms", None)
+            if hit["host"] == local and (hit["provider"], hit["session_id"]) in live_ids:
+                continue  # archived but not yet removed from the live store
+            archived.append(hit)
+        info = index_info(status.root)
+        archive_info.update(searched_sessions=found["searched_sessions"],
+                            matching_sessions=found["matching_sessions"], index_built_at=info["built_at"])
+        if include_tool_output and not info["tool_output_indexed"]:
+            archive_info["note"] = ("The archive index was built without tool output, so tool output "
+                                    "was not searched there; rebuild with `archive index --with-tools`.")
+        response["searched_sessions"] += found["searched_sessions"]
+        response["matching_sessions"] += found["matching_sessions"]
+    elif status.state != "not_configured":
+        archive_info["note"] = status.message
+    response["results"] = _merge_hits(
+        live_hits, archived, _bounded(limit, DEFAULT_LIMIT, MAX_LIMIT),
+        by_recency=not terms or sort_by == "recent",
     )
     response["providers"] = list(selected)
+    response["host"] = local
+    response["archive"] = archive_info
     return response
 
 
@@ -350,6 +432,61 @@ def _page_notice(before: int, after: int, page: int, from_end: bool) -> tuple[st
     return top, bottom
 
 
+def _render_read(
+    session: ChatSession, *, include_tools: bool, max_tool_output: int, max_chars: int,
+    max_assistant_chars: int, level: str, from_end: bool, page: int,
+) -> dict[str, object]:
+    bounded_chars = _bounded(max_chars, DEFAULT_MAX_CHARS, MAX_CHARS)
+    header, blocks, footer = render_session_parts(
+        session,
+        include_tools=include_tools,
+        include_thinking=False,
+        include_metrics=True,
+        include_files=True,
+        max_tool_output=max(0, max_tool_output),
+        max_assistant_chars=min(max(0, max_assistant_chars), MAX_ASSISTANT_CHARS),
+        detail=level,
+        group_notifications=True,
+    )
+    if footer and blocks:
+        blocks[-1] = blocks[-1] + "\n" + footer
+    elif footer:
+        header = header + "\n" + footer
+    budget = max(bounded_chars - len(header) - _NOTICE_RESERVE, 200)
+    # A turn longer than a page is split so every part is reachable.
+    owner: list[int] = []
+    pieces: list[str] = []
+    for turn, block in enumerate(blocks):
+        chunks = _split_block(block, max(budget - 100, 100)) if len(block) + 1 > budget else [block]
+        pieces += chunks
+        owner += [turn] * len(chunks)
+    blocks = pieces
+    pages = _page_blocks(blocks, budget, from_end)
+    total = max(len(pages), 1)
+    if page >= total:
+        raise ValueError(f"page {page} is out of range; this transcript has {total} page(s)")
+    if pages:
+        first, stop = pages[page]
+        chosen = blocks[first:stop]
+        shown = set(owner[first:stop])
+        before = len(set(owner[:first]) - shown)
+        after = len(set(owner[stop:]) - shown)
+        top, bottom = _page_notice(before, after, page, from_end)
+        parts = [header] + ([top] if top else []) + chosen + ([bottom] if bottom else [])
+    else:
+        parts = [header]
+    content = _collapse_blank_lines("\n".join(parts)).rstrip() + "\n"
+    return {
+        "session": _session_metadata(session),
+        "content": content,
+        "truncated": total > 1,
+        "page": page,
+        "pages": total,
+        "detail": level,
+        "from_end": from_end,
+    }
+
+
 def read_session(
     provider: str,
     session_id: str,
@@ -363,6 +500,10 @@ def read_session(
     detail: str | None = None,
     from_end: bool = True,
     page: int = 0,
+    host: str | None = None,
+    archive: str | Path | None = None,
+    include_archive: bool = True,
+    include_live: bool = True,
 ) -> dict[str, object]:
     """Find one session and render a bounded, readable transcript.
 
@@ -376,6 +517,11 @@ def read_session(
     all of it (from_end=True shows the end of that turn on page 0). The result
     reports truncated, page and pages. Turn numbers mean the same at every
     detail level.
+
+    The live stores are searched first (unless `host` names another machine);
+    when the session is not there and an archive is configured and available,
+    it is read from the archive. The result's `origin` says which, and `host`
+    which machine it came from.
     """
     _validate_providers([provider])
     if not session_id.strip():
@@ -383,62 +529,32 @@ def read_session(
     if page < 0:
         raise ValueError("page must be zero or greater")
     level = resolve_detail(detail, condensed)
-    bounded_chars = _bounded(max_chars, DEFAULT_MAX_CHARS, MAX_CHARS)
-    for item in iter_discover({provider}):
-        session = item.session
-        if session is None:
-            continue
-        actual_id = session.session_id or item.path.stem
-        if actual_id != session_id:
-            continue
-        if workspace and workspace.casefold() not in session.workspace.casefold():
-            continue
-        header, blocks, footer = render_session_parts(
-            session,
-            include_tools=include_tools,
-            include_thinking=False,
-            include_metrics=True,
-            include_files=True,
-            max_tool_output=max(0, max_tool_output),
-            max_assistant_chars=min(max(0, max_assistant_chars), MAX_ASSISTANT_CHARS),
-            detail=level,
-            group_notifications=True,
-        )
-        if footer and blocks:
-            blocks[-1] = blocks[-1] + "\n" + footer
-        elif footer:
-            header = header + "\n" + footer
-        budget = max(bounded_chars - len(header) - _NOTICE_RESERVE, 200)
-        # A turn longer than a page is split so every part is reachable.
-        owner: list[int] = []
-        pieces: list[str] = []
-        for turn, block in enumerate(blocks):
-            chunks = _split_block(block, max(budget - 100, 100)) if len(block) + 1 > budget else [block]
-            pieces += chunks
-            owner += [turn] * len(chunks)
-        blocks = pieces
-        pages = _page_blocks(blocks, budget, from_end)
-        total = max(len(pages), 1)
-        if page >= total:
-            raise ValueError(f"page {page} is out of range; this transcript has {total} page(s)")
-        if pages:
-            first, stop = pages[page]
-            chosen = blocks[first:stop]
-            shown = set(owner[first:stop])
-            before = len(set(owner[:first]) - shown)
-            after = len(set(owner[stop:]) - shown)
-            top, bottom = _page_notice(before, after, page, from_end)
-            parts = [header] + ([top] if top else []) + chosen + ([bottom] if bottom else [])
-        else:
-            parts = [header]
-        content = _collapse_blank_lines("\n".join(parts)).rstrip() + "\n"
-        return {
-            "session": _session_metadata(session),
-            "content": content,
-            "truncated": total > 1,
-            "page": page,
-            "pages": total,
-            "detail": level,
-            "from_end": from_end,
-        }
+    options = dict(
+        include_tools=include_tools, max_tool_output=max_tool_output, max_chars=max_chars,
+        max_assistant_chars=max_assistant_chars, level=level, from_end=from_end, page=page,
+    )
+    local = default_host()
+    if include_live and (host is None or host == local):
+        for item in iter_discover({provider}):
+            session = item.session
+            if session is None:
+                continue
+            actual_id = session.session_id or item.path.stem
+            if actual_id != session_id:
+                continue
+            if workspace and workspace.casefold() not in session.workspace.casefold():
+                continue
+            return {**_render_read(session, **options), "origin": "live", "host": local}
+    status = archive_status(archive) if include_archive else ArchiveStatus("not_configured")
+    if status.ok:
+        rows = find_sessions(status.root, provider, session_id, host=host, workspace=workspace)
+        for row in rows:
+            session = load_session(status.root, row)
+            if session is not None:
+                result = {**_render_read(session, **options), "origin": "archive", "host": row["host"]}
+                if len(rows) > 1:
+                    result["archive_matches"] = len(rows)
+                return result
+    elif status.state not in ("not_configured",):
+        raise ValueError(f"Session not found: {provider}/{session_id}. {status.message}")
     raise ValueError(f"Session not found: {provider}/{session_id}")

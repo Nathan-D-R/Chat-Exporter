@@ -1,0 +1,717 @@
+"""A long-term archive of raw chat stores, and retention that moves old chats into it.
+
+Layout of an archive root:
+
+    archive.json                      format marker
+    raw/<host>/<source>/...           raw copies, laid out like the provider's own store
+    manifest/<host>/<source>.json     sha256, size and mtime of every file copied in
+    index.sqlite                      derived search index (see archive_index)
+
+`<source>` is a provider name. Its directory mirrors the provider's store root
+(`~/.claude/projects` for claude, `~/.codex/sessions` for codex, ...), so it can
+also be passed to `--root NAME=PATH`. A source directory that holds a whole home
+folder instead (`<source>/.claude/projects/...`) is understood too.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import sqlite3
+import time
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Iterable, Iterator
+
+from .discovery import _vscode_config_roots, find_workspace_storage_dirs, get_workspace_name, list_chat_session_files
+from .parser import ChatSession, parse_session
+from .providers import (
+    PROVIDERS,
+    _claude_agent_files,
+    _copilot_cli_usage,
+    _copilot_desktop_index,
+    discover_agy,
+    discover_opencode,
+    parse_claude,
+    parse_codex,
+    parse_copilot_cli,
+)
+
+ARCHIVE_ENV = "CHAT_EXPORTER_ARCHIVE"
+HOST_ENV = "CHAT_EXPORTER_HOST"
+FORMAT_VERSION = 1
+MARKER = "archive.json"
+INDEX_NAME = "index.sqlite"
+
+# Stores made of one file (or one folder) per session, which ingest can copy.
+INGEST_PROVIDERS = ("copilot", "copilot-cli", "copilot-desktop", "claude", "codex")
+# Stores whose live files retention may remove after they are archived.
+RETAIN_PROVIDERS = ("copilot", "claude", "codex")
+# Stores kept in shared databases: indexed from staged copies, never ingested here.
+BULK_PROVIDERS = ("agy", "opencode")
+
+DEFAULT_RETAIN_DAYS = 14
+# Nothing modified within this window is ever moved, whatever the cutoff says.
+ACTIVE_GUARD_SECONDS = 3600
+_CHUNK = 1 << 20
+_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+# ---------------------------------------------------------------------------
+# Names, roots and availability
+# ---------------------------------------------------------------------------
+
+def default_host() -> str:
+    """This machine's name for archive purposes: CHAT_EXPORTER_HOST or its hostname."""
+    return (os.environ.get(HOST_ENV) or socket.gethostname().split(".")[0] or "local").strip()
+
+
+def check_segment(value: str, what: str) -> str:
+    """A host or source name must be a plain folder name."""
+    if not _SEGMENT_RE.match(value):
+        raise ValueError(f"{what} {value!r} must be letters, digits, '.', '_' or '-'")
+    return value
+
+
+def archive_path(explicit: str | Path | None = None) -> Path | None:
+    """The configured archive root: the explicit value, else CHAT_EXPORTER_ARCHIVE."""
+    raw = str(explicit) if explicit else os.environ.get(ARCHIVE_ENV, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+@dataclass(frozen=True)
+class ArchiveStatus:
+    state: str  # "not_configured", "unavailable", "no_index" or "ok"
+    root: Path | None = None
+    message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.state == "ok"
+
+    def as_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {"status": self.state, "configured": self.root is not None}
+        if self.root is not None:
+            data["root"] = str(self.root)
+        if self.message:
+            data["message"] = self.message
+        return data
+
+
+def is_archive(root: Path) -> bool:
+    """True when `root` holds an archive. An empty folder is not one: a volume
+    that is not mounted leaves just its mount point behind."""
+    try:
+        return (root / MARKER).is_file() or (root / "raw").is_dir() or (root / INDEX_NAME).is_file()
+    except OSError:
+        return False
+
+
+def archive_status(explicit: str | Path | None = None) -> ArchiveStatus:
+    root = archive_path(explicit)
+    if root is None:
+        return ArchiveStatus("not_configured")
+    if not is_archive(root):
+        return ArchiveStatus(
+            "unavailable", root,
+            "The archive is configured but not available (is its volume mounted?). "
+            "Results cover the live stores only; older chats may exist in the archive.",
+        )
+    if not (root / INDEX_NAME).is_file():
+        return ArchiveStatus(
+            "no_index", root,
+            "The archive has no search index yet; run `chat-exporter archive index`. "
+            "Results cover the live stores only.",
+        )
+    return ArchiveStatus("ok", root)
+
+
+def init_archive(root: Path) -> None:
+    """Create the marker file (and the folder) for a new archive."""
+    root.mkdir(parents=True, exist_ok=True)
+    marker = root / MARKER
+    if not marker.exists():
+        _write_json(marker, {"format": FORMAT_VERSION, "created": _now_iso()})
+
+
+def require_archive(root: Path, *, init: bool = False, write: bool = True) -> None:
+    """Refuse to use a folder that is not an archive, unless asked to start one.
+
+    An unmounted volume leaves an empty mount point behind; writing into it would
+    put raw chats on the unencrypted disk underneath. With `write`, a missing
+    marker file is created (staged archives have raw/ but no marker).
+    """
+    if is_archive(root):
+        if write and not (root / MARKER).exists():
+            init_archive(root)
+        return
+    if not init:
+        raise ValueError(
+            f"{root} is not an archive (no {MARKER}, raw/ or {INDEX_NAME}). If its volume should "
+            "be mounted, mount it; to start a new archive here, pass --init."
+        )
+    if write:
+        init_archive(root)
+
+
+def source_dir(root: Path, host: str, source: str) -> Path:
+    return root / "raw" / check_segment(host, "host") / check_segment(source, "source")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _write_json(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Stores: where a provider keeps its files, and what makes up one session
+# ---------------------------------------------------------------------------
+
+def live_roots(provider: str) -> list[Path]:
+    """The default store roots for a provider on this machine (as the providers read them)."""
+    home = Path.home()
+    if provider == "claude":
+        return [home / ".claude" / "projects"]
+    if provider == "codex":
+        return [Path(os.environ.get("CODEX_HOME", home / ".codex")) / "sessions"]
+    if provider == "copilot":
+        return _vscode_config_roots()
+    if provider in ("copilot-cli", "copilot-desktop"):
+        return [home / ".copilot"]
+    return []
+
+
+# Folders to look in, in order, when a source directory holds more than the
+# provider's own root (a staged copy of a whole home folder).
+_NESTED_ROOTS = {
+    "claude": ("projects", ".claude/projects"),
+    "codex": ("sessions", ".codex/sessions"),
+    "copilot": ("User", "Code/User", ".config/Code/User"),
+    "copilot-cli": (".copilot",),
+    "copilot-desktop": (".copilot",),
+    "agy": (".gemini/antigravity-cli", "antigravity-cli"),
+    "opencode": (".local/share/opencode", "opencode"),
+}
+
+
+def resolve_root(provider: str, directory: Path) -> Path:
+    """The provider store root inside an archive source directory."""
+    if provider == "copilot" and (directory / "workspaceStorage").is_dir():
+        return directory
+    for sub in _NESTED_ROOTS.get(provider, ()):
+        candidate = directory / sub
+        if candidate.is_dir():
+            return candidate
+    return directory
+
+
+@dataclass(frozen=True)
+class Unit:
+    """One session as it sits in a store: the files that go together, relative
+    to the store root. `files` move with the session (the first is the
+    transcript); `shared` files are copied alongside but never removed."""
+    provider: str
+    files: tuple[tuple[Path, str], ...]
+    shared: tuple[tuple[Path, str], ...] = ()
+
+    @property
+    def primary(self) -> tuple[Path, str]:
+        return self.files[0]
+
+    @property
+    def newest_mtime(self) -> float:
+        newest = 0.0
+        for path, _ in self.files:
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                continue
+        return newest
+
+    @property
+    def size(self) -> int:
+        total = 0
+        for path, _ in self.files:
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+        return total
+
+
+def _tree_files(directory: Path) -> list[Path]:
+    return sorted(p for p in directory.rglob("*") if p.is_file() and not p.is_symlink())
+
+
+def _rel(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+def _claude_units(root: Path) -> Iterator[Unit]:
+    files = sorted(p for p in root.rglob("*.jsonl") if not p.is_symlink())
+    # A session's own folder (<id>/) holds its subagent transcripts and saved tool results.
+    session_dirs = {p.with_suffix("") for p in files if p.with_suffix("").is_dir()}
+    for path in files:
+        if any(parent in session_dirs for parent in path.parents):
+            continue
+        members = [path]
+        companion = path.with_suffix("")
+        if companion in session_dirs:
+            members += _tree_files(companion)
+        yield Unit("claude", tuple((p, _rel(p, root)) for p in members))
+
+
+def _codex_units(root: Path) -> Iterator[Unit]:
+    for path in sorted(root.rglob("*.jsonl")):
+        if not path.is_symlink():
+            yield Unit("codex", ((path, _rel(path, root)),))
+
+
+def _copilot_units(root: Path) -> Iterator[Unit]:
+    for ws_dir in find_workspace_storage_dirs(root):
+        shared = ((ws_dir / "workspace.json", _rel(ws_dir / "workspace.json", root)),)
+        for path in list_chat_session_files(ws_dir):
+            yield Unit("copilot", ((path, _rel(path, root)),), shared)
+
+
+def _copilot_cli_units(root: Path, provider: str) -> Iterator[Unit]:
+    state = root / "session-state"
+    if not state.is_dir():
+        return
+    desktop = _copilot_desktop_index(root)
+    shared = tuple(
+        (root / name, name) for name in ("data.db", "session-store.db") if (root / name).is_file()
+    )
+    for directory in sorted(state.iterdir()):
+        events = directory / "events.jsonl"
+        if not events.is_file():
+            continue
+        if ("copilot-desktop" if directory.name in desktop else "copilot-cli") != provider:
+            continue
+        members = [events] + [p for p in _tree_files(directory) if p != events]
+        yield Unit(provider, tuple((p, _rel(p, root)) for p in members), shared)
+
+
+def iter_units(provider: str, root: Path) -> Iterator[Unit]:
+    """The sessions in a file-based store rooted at `root`."""
+    if not root.is_dir():
+        return
+    if provider == "claude":
+        yield from _claude_units(root)
+    elif provider == "codex":
+        yield from _codex_units(root)
+    elif provider == "copilot":
+        yield from _copilot_units(root)
+    elif provider in ("copilot-cli", "copilot-desktop"):
+        yield from _copilot_cli_units(root, provider)
+    else:
+        raise ValueError(f"{provider} has no per-session files to enumerate")
+
+
+# ---------------------------------------------------------------------------
+# Parsing a stored session back into a ChatSession
+# ---------------------------------------------------------------------------
+
+class StoreParser:
+    """Parses single session files from one store root, caching what is shared."""
+
+    def __init__(self, provider: str, root: Path):
+        self.provider, self.root = provider, root
+        self._agents: dict[Path, dict[str, Path]] = {}
+        self._usage: dict | None = None
+        self._desktop: dict[str, str | None] | None = None
+
+    def parse(self, path: Path) -> ChatSession | None:
+        provider = self.provider
+        if provider == "claude":
+            if path.parent not in self._agents:
+                self._agents[path.parent] = _claude_agent_files(path.parent)
+            return parse_claude(path, self._agents[path.parent])
+        if provider == "codex":
+            return parse_codex(path)
+        if provider == "copilot":
+            session = parse_session(path)
+            if session:
+                session.workspace = get_workspace_name(path.parent.parent)
+                session.source_path = str(path)
+            return session
+        if provider in ("copilot-cli", "copilot-desktop"):
+            if self._usage is None:
+                self._usage = _copilot_cli_usage(self.root)
+                self._desktop = _copilot_desktop_index(self.root)
+            title = (self._desktop or {}).get(path.parent.name) if provider == "copilot-desktop" else None
+            return parse_copilot_cli(path, self._usage, provider=provider, title=title)
+        raise ValueError(f"{provider} sessions are read in bulk, not one file at a time")
+
+    def bulk(self) -> Iterable[tuple[Path, ChatSession | None]]:
+        """Every session in a database-backed store (agy, opencode)."""
+        found = discover_agy(self.root) if self.provider == "agy" else discover_opencode(self.root)
+        for item in found:
+            yield item.path, item.session
+
+
+# ---------------------------------------------------------------------------
+# Manifest
+# ---------------------------------------------------------------------------
+
+def manifest_path(root: Path, host: str, source: str) -> Path:
+    return root / "manifest" / check_segment(host, "host") / f"{check_segment(source, 'source')}.json"
+
+
+def load_manifest(root: Path, host: str, source: str) -> dict[str, dict]:
+    path = manifest_path(root, host, source)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    files = data.get("files") if isinstance(data, dict) else None
+    return files if isinstance(files, dict) else {}
+
+
+def save_manifest(root: Path, host: str, source: str, files: dict[str, dict]) -> None:
+    _write_json(manifest_path(root, host, source),
+                {"format": FORMAT_VERSION, "host": host, "source": source, "files": files})
+
+
+# ---------------------------------------------------------------------------
+# Ingest: copy live files into the archive and verify each by checksum
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FileResult:
+    rel: str                 # path relative to the store root (and to raw/<host>/<source>)
+    status: str              # copied, updated, unchanged, conflict, error, or would-copy/would-update
+    size: int = 0            # source size and mtime when read
+    mtime_ns: int = 0
+    sha256: str = ""
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status in ("copied", "updated", "unchanged")
+
+
+@dataclass
+class UnitResult:
+    provider: str
+    files: list[FileResult] = field(default_factory=list)
+    shared: list[FileResult] = field(default_factory=list)
+    unit: Unit | None = None
+
+    @property
+    def ok(self) -> bool:
+        return all(f.ok for f in self.files)
+
+    @property
+    def key(self) -> str:
+        return self.files[0].rel if self.files else ""
+
+
+def _copy_verified(src: Path, dest: Path) -> tuple[str, int, int]:
+    """Copy src to dest through a temporary file, hashing as it goes, then read
+    dest back and compare. Returns (sha256, size, mtime_ns) of the source as
+    copied; raises OSError if the source changed during the copy or the copy
+    does not match."""
+    before = src.stat()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".part")
+    digest = hashlib.sha256()
+    try:
+        with src.open("rb") as reader, tmp.open("wb") as writer:
+            while chunk := reader.read(_CHUNK):
+                digest.update(chunk)
+                writer.write(chunk)
+            writer.flush()
+            os.fsync(writer.fileno())
+        after = src.stat()
+        if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            raise OSError("source changed while it was being copied")
+        os.chmod(tmp, 0o600)
+        os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns))
+        if sha256_file(tmp) != digest.hexdigest():
+            raise OSError("copy does not match the source")
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return digest.hexdigest(), before.st_size, before.st_mtime_ns
+
+
+def _backup_sqlite(src: Path, dest: Path) -> tuple[str, int, int]:
+    """Consistent copy of a live SQLite file (it may be open elsewhere)."""
+    before = src.stat()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".part")
+    try:
+        with closing(sqlite3.connect(f"file:{src}?mode=ro", uri=True)) as source_db, \
+                closing(sqlite3.connect(tmp)) as target_db:
+            source_db.backup(target_db)
+        digest = sha256_file(tmp)
+        if dest.is_file() and sha256_file(dest) == digest:
+            return digest, dest.stat().st_size, before.st_mtime_ns
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return digest, dest.stat().st_size, before.st_mtime_ns
+
+
+def _ingest_file(
+    src: Path, rel: str, dest_dir: Path, manifest: dict[str, dict], *,
+    dry_run: bool, sqlite_file: bool = False,
+) -> FileResult:
+    dest = dest_dir / rel
+    try:
+        st = src.stat()
+    except OSError as exc:
+        return FileResult(rel, "error", detail=str(exc))
+    result = FileResult(rel, "", st.st_size, st.st_mtime_ns)
+    entry = manifest.get(rel)
+    try:
+        if dest.is_file():
+            dest_size = dest.stat().st_size
+            if not sqlite_file and entry and entry.get("size") == st.st_size == dest_size \
+                    and entry.get("mtime_ns") == st.st_mtime_ns:
+                result.status, result.sha256 = "unchanged", str(entry.get("sha256", ""))
+                return result
+            if not sqlite_file and dest_size == st.st_size:
+                live_sha = sha256_file(src)
+                if live_sha == sha256_file(dest):
+                    result.status, result.sha256 = "unchanged", live_sha
+                    return result
+            # The archived copy differs. Logs only grow, so a smaller source means
+            # the archive holds more than the live file: leave it alone.
+            if not sqlite_file and st.st_size < dest_size:
+                result.status = "conflict"
+                result.detail = "archived copy is larger than the live file; not overwritten"
+                return result
+            action = "update"
+        else:
+            action = "copy"
+        if dry_run:
+            result.status = f"would-{action}"
+            return result
+        if sqlite_file:
+            old = sha256_file(dest) if dest.is_file() else ""
+            sha, size, mtime = _backup_sqlite(src, dest)
+            if sha == old:
+                result.status, result.sha256 = "unchanged", sha
+                return result
+        else:
+            sha, size, mtime = _copy_verified(src, dest)
+    except (OSError, sqlite3.Error) as exc:
+        result.status, result.detail = "error", str(exc)
+        return result
+    result.status = "updated" if action == "update" else "copied"
+    result.sha256, result.size, result.mtime_ns = sha, size, mtime
+    manifest[rel] = {"sha256": sha, "size": size, "mtime_ns": mtime, "ingested_at": _now_iso()}
+    return result
+
+
+def ingest_units(
+    root: Path, host: str, source: str, units: Iterable[Unit], *, dry_run: bool = False,
+) -> list[UnitResult]:
+    """Copy units into raw/<host>/<source>, verified, and record them in the manifest."""
+    dest_dir = source_dir(root, host, source)
+    manifest = load_manifest(root, host, source)
+    results: list[UnitResult] = []
+    done_shared: set[str] = set()
+    try:
+        for unit in units:
+            result = UnitResult(unit.provider, unit=unit)
+            for path, rel in unit.files:
+                result.files.append(_ingest_file(path, rel, dest_dir, manifest, dry_run=dry_run))
+            for path, rel in unit.shared:
+                if rel in done_shared:
+                    continue
+                done_shared.add(rel)
+                result.shared.append(_ingest_file(
+                    path, rel, dest_dir, manifest, dry_run=dry_run, sqlite_file=path.suffix == ".db"))
+            results.append(result)
+    finally:
+        if not dry_run and results:
+            save_manifest(root, host, source, manifest)
+    return results
+
+
+def ingest(
+    root: Path, host: str, providers: Iterable[str] | None = None,
+    roots: dict[str, Path] | None = None, *, dry_run: bool = False, init: bool = False,
+) -> dict[str, list[UnitResult]]:
+    """Copy every session in the live file-based stores into the archive."""
+    chosen = list(providers or INGEST_PROVIDERS)
+    unsupported = [p for p in chosen if p not in INGEST_PROVIDERS]
+    if unsupported:
+        raise ValueError(
+            f"cannot ingest {', '.join(unsupported)}: only {', '.join(INGEST_PROVIDERS)} are "
+            "copied from live stores (stage database-backed stores by hand, then run `archive index`)")
+    check_segment(host, "host")
+    require_archive(root, init=init, write=not dry_run)
+    roots = roots or {}
+    out: dict[str, list[UnitResult]] = {}
+    for provider in chosen:
+        store_roots = [roots[provider]] if provider in roots else live_roots(provider)
+        results: list[UnitResult] = []
+        for store in store_roots:
+            results += ingest_units(root, host, provider, iter_units(provider, store), dry_run=dry_run)
+        out[provider] = results
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Retention: archive old sessions, verify, then remove them from the live store
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RetainReport:
+    cutoff_days: float
+    delete: bool
+    eligible: list[UnitResult] = field(default_factory=list)
+    skipped_recent: int = 0
+    removed: list[UnitResult] = field(default_factory=list)
+    kept: list[tuple[UnitResult, str]] = field(default_factory=list)  # archived but left in place, with why
+
+
+def _prune_empty(directory: Path, stop: Path) -> None:
+    while directory != stop and directory.is_dir():
+        try:
+            directory.rmdir()
+        except OSError:
+            return
+        directory = directory.parent
+
+
+def _verified_for_removal(result: UnitResult, dest_dir: Path, cutoff: float) -> str:
+    """Empty string when every live file still matches its archived copy; else the reason not to remove."""
+    unit = result.unit
+    assert unit is not None
+    if not result.ok:
+        return "not every file was archived"
+    for (path, rel), file_result in zip(unit.files, result.files):
+        copy = dest_dir / rel
+        try:
+            st = path.stat()
+            if (st.st_size, st.st_mtime_ns) != (file_result.size, file_result.mtime_ns):
+                return f"{rel} changed after it was read"
+            if st.st_mtime > cutoff:
+                return f"{rel} was modified recently"
+            live_sha = sha256_file(path)
+            if live_sha != sha256_file(copy):
+                return f"{rel} does not match its archived copy"
+            after = path.stat()
+            if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+                return f"{rel} changed while it was being checked"
+        except OSError as exc:
+            return f"{rel}: {exc}"
+    return ""
+
+
+def retain(
+    root: Path, host: str, providers: Iterable[str] | None = None,
+    roots: dict[str, Path] | None = None, *, older_than_days: float = DEFAULT_RETAIN_DAYS,
+    delete: bool = False, init: bool = False, now: float | None = None,
+    reindex: Callable[[str, list[str]], None] | None = None,
+) -> RetainReport:
+    """Move sessions idle for more than `older_than_days` into the archive.
+
+    Without `delete` nothing is written or removed; the report lists what would
+    move. With it, each eligible session is copied and checksum-verified, the
+    index is updated through `reindex(host, providers)` (an error there stops
+    before anything is removed), and only then are live files that still match
+    their archived copy removed. A session modified inside the cutoff, or
+    within ACTIVE_GUARD_SECONDS of now, is never touched.
+    """
+    chosen = list(providers or RETAIN_PROVIDERS)
+    unsupported = [p for p in chosen if p not in RETAIN_PROVIDERS]
+    if unsupported:
+        raise ValueError(f"retention does not cover {', '.join(unsupported)}; "
+                         f"supported: {', '.join(RETAIN_PROVIDERS)}")
+    if older_than_days < 0:
+        raise ValueError("older_than_days must be zero or greater")
+    check_segment(host, "host")
+    require_archive(root, init=init, write=delete)
+    roots = roots or {}
+    current = time.time() if now is None else now
+    cutoff = current - max(older_than_days * 86400, ACTIVE_GUARD_SECONDS)
+    report = RetainReport(older_than_days, delete)
+    by_provider: dict[str, list[UnitResult]] = {}
+    for provider in chosen:
+        store_roots = [roots[provider]] if provider in roots else live_roots(provider)
+        eligible: list[Unit] = []
+        for store in store_roots:
+            for unit in iter_units(provider, store):
+                if unit.newest_mtime > cutoff:
+                    report.skipped_recent += 1
+                else:
+                    eligible.append(unit)
+        results = ingest_units(root, host, provider, eligible, dry_run=not delete)
+        by_provider[provider] = results
+        report.eligible += results
+    if not delete:
+        return report
+    if reindex is not None:
+        reindex(host, [p for p, results in by_provider.items() if results])
+    for provider, results in by_provider.items():
+        dest_dir = source_dir(root, host, provider)
+        for result in results:
+            reason = _verified_for_removal(result, dest_dir, cutoff)
+            if reason:
+                report.kept.append((result, reason))
+                continue
+            assert result.unit is not None
+            stop = result.unit.primary[0].parent
+            for path, _ in result.unit.files:
+                path.unlink()
+            for path, _ in result.unit.files:
+                _prune_empty(path.parent, stop)
+            report.removed.append(result)
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Verify
+# ---------------------------------------------------------------------------
+
+def verify(root: Path, hosts: Iterable[str] | None = None) -> dict[str, object]:
+    """Re-hash every archived file against the manifest."""
+    checked = 0
+    problems: list[dict[str, str]] = []
+    unmanifested = 0
+    wanted = set(hosts or [])
+    for host_dir in sorted((root / "raw").glob("*")) if (root / "raw").is_dir() else []:
+        if not host_dir.is_dir() or (wanted and host_dir.name not in wanted):
+            continue
+        for src_dir in sorted(p for p in host_dir.iterdir() if p.is_dir()):
+            files = load_manifest(root, host_dir.name, src_dir.name)
+            for rel, entry in sorted(files.items()):
+                path = src_dir / rel
+                checked += 1
+                where = f"{host_dir.name}/{src_dir.name}/{rel}"
+                if not path.is_file():
+                    problems.append({"file": where, "problem": "missing"})
+                elif sha256_file(path) != entry.get("sha256"):
+                    problems.append({"file": where, "problem": "checksum mismatch"})
+            for path in src_dir.rglob("*"):
+                if path.is_file() and not path.name.endswith(".part") \
+                        and not path.name.upper().startswith("MANIFEST") \
+                        and path.relative_to(src_dir).as_posix() not in files:
+                    unmanifested += 1
+    return {"checked": checked, "problems": problems, "unmanifested": unmanifested}
