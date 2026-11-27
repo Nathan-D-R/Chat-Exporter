@@ -482,6 +482,88 @@ class RetainTests(Workspace):
         self.assertEqual(list(self.arch.iterdir()), [])
 
 
+class HardeningTests(Workspace):
+    def test_symlinked_companion_folder_is_never_archived_or_removed(self):
+        outside = Path(self._tmp.name) / "elsewhere"
+        outside.mkdir()
+        precious = outside / "keep.txt"
+        precious.write_text("not a chat")
+        _age(precious, 40)
+        make_claude(self.claude, "proj-a", "s1", "q", "a")
+        (self.claude / "proj-a" / "s1").symlink_to(outside)
+        report = archive.retain(self.arch, "desk", ["claude"], self.roots, delete=True, init=True)
+        self.assertEqual(len(report.removed), 1)
+        self.assertTrue(precious.exists())
+        self.assertFalse((self.arch / "raw" / "desk" / "claude" / "proj-a" / "s1" / "keep.txt").exists())
+
+    def test_rewritten_live_file_does_not_replace_the_archived_copy(self):
+        path = make_claude(self.claude, "proj-a", "s1", "original question", "a")
+        self.ingest(providers=["claude"])
+        kept = (self.arch / "raw" / "desk" / "claude" / "proj-a" / "s1.jsonl").read_bytes()
+        path.write_text("X" * (len(kept) + 50))  # larger, but not an extension
+        out = self.ingest(providers=["claude"])
+        self.assertEqual(self.statuses(out)["claude"], ["conflict"])
+        self.assertEqual((self.arch / "raw" / "desk" / "claude" / "proj-a" / "s1.jsonl").read_bytes(), kept)
+
+    def test_file_changed_just_before_removal_is_kept(self):
+        make_claude(self.claude, "proj-a", "s1", "q", "a")
+        live = self.claude / "proj-a" / "s1.jsonl"
+        real = archive._verified_for_removal
+
+        def verify_then_touch(*args):
+            reason = real(*args)
+            live.write_text(live.read_text() + "\n")
+            return reason
+
+        with mock.patch.object(archive, "_verified_for_removal", verify_then_touch):
+            report = archive.retain(self.arch, "desk", ["claude"], self.roots, delete=True, init=True)
+        self.assertTrue(live.exists())
+        self.assertIn("just before removal", report.kept[0][1])
+
+    def test_damaged_index_does_not_hide_live_results(self):
+        make_claude(self.claude, "proj-a", "s1", "ledger", "a")
+        self.ingest(providers=["claude"])
+        archive_index.build_index(self.arch)
+        (self.arch / "index.sqlite").write_bytes(b"this is not a database" * 100)
+        with mock.patch.dict(os.environ, {archive.ARCHIVE_ENV: str(self.arch)}):
+            with mock.patch.object(search, "iter_discover", return_value=[_live_item("l", "Live", "ledger")]):
+                result = search.search_history("ledger")
+        self.assertEqual([h["origin"] for h in result["results"]], ["live"])
+        self.assertEqual(result["archive"]["status"], "error")
+
+    def test_rebuild_keeps_tool_output_indexing(self):
+        make_claude(self.claude, "proj-a", "s1", "q", "a")
+        self.ingest(providers=["claude"])
+        archive_index.build_index(self.arch, with_tools=True)
+        archive_index.build_index(self.arch, rebuild=True)
+        self.assertTrue(archive_index.index_info(self.arch)["tool_output_indexed"])
+
+    def test_read_skips_an_indexed_file_that_has_gone(self):
+        make_claude(self.claude, "proj-a", "s1", "ledger", "a")
+        self.ingest(providers=["claude"])
+        self.ingest(providers=["claude"], host="other")
+        archive_index.build_index(self.arch)
+        (self.arch / "raw" / "desk" / "claude" / "proj-a" / "s1.jsonl").unlink()
+        with mock.patch.dict(os.environ, {archive.ARCHIVE_ENV: str(self.arch)}):
+            with mock.patch.object(search, "iter_discover", return_value=[]):
+                self.assertEqual(search.read_session("claude", "s1")["host"], "other")
+
+    def test_a_changed_subagent_file_triggers_reindexing(self):
+        make_claude(self.claude, "proj-a", "s1", "q", "a", companion=True)
+        self.ingest(providers=["claude"])
+        archive_index.build_index(self.arch)
+        sub = self.arch / "raw" / "desk" / "claude" / "proj-a" / "s1" / "subagents" / "agent-a1.jsonl"
+        sub.write_text(sub.read_text() + " changed")
+        self.assertEqual(archive_index.build_index(self.arch)["indexed"], 1)
+
+    def test_verify_reports_a_deleted_source_folder(self):
+        make_claude(self.claude, "proj-a", "s1", "q", "a")
+        self.ingest(providers=["claude"])
+        import shutil
+        shutil.rmtree(self.arch / "raw" / "desk" / "claude")
+        self.assertEqual([p["problem"] for p in archive.verify(self.arch)["problems"]], ["missing"])
+
+
 class CliTests(Workspace):
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()

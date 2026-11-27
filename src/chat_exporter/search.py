@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
@@ -302,7 +303,7 @@ def search_history(
         raise ValueError("query must contain at least one searchable word")
     if sort_by not in ("relevance", "recent"):
         raise ValueError("sort_by must be 'relevance' or 'recent'")
-    status = archive_status(archive) if include_archive else ArchiveStatus("not_configured")
+    status = archive_status(archive) if include_archive else ArchiveStatus("disabled")
     if include_live and (host is None or host == local):
         response = search_discovered(
             iter_discover(set(selected)), query, workspace=workspace, limit=limit,
@@ -315,6 +316,29 @@ def search_history(
     live_hits = [{**hit, "host": local, "origin": "live"} for hit in response["results"]]
     archived: list[dict[str, object]] = []
     archive_info: dict[str, object] = status.as_dict()
+    try:
+        archived = _archive_hits(status, terms, providers, selected, workspace, host, limit,
+                                 include_tool_output, recent_days, since_ms, until_ms, sort_by,
+                                 local, live_hits, archive_info, response)
+    except sqlite3.Error as exc:  # a locked or damaged index must not hide the live results
+        archived = []
+        archive_info.update(status="error", note=f"The archive index could not be read ({exc}); "
+                            "results cover the live stores only.")
+    response["results"] = _merge_hits(
+        live_hits, archived, _bounded(limit, DEFAULT_LIMIT, MAX_LIMIT),
+        by_recency=not terms or sort_by == "recent",
+    )
+    response["providers"] = list(selected)
+    response["host"] = local
+    response["archive"] = archive_info
+    return response
+
+
+def _archive_hits(
+    status, terms, providers, selected, workspace, host, limit, include_tool_output, recent_days,
+    since_ms, until_ms, sort_by, local, live_hits, archive_info, response,
+) -> list[dict[str, object]]:
+    archived: list[dict[str, object]] = []
     if status.ok:
         bounded = _bounded(limit, DEFAULT_LIMIT, MAX_LIMIT)
         recent_ms = _recent_cutoff(recent_days)
@@ -338,16 +362,9 @@ def search_history(
                                     "was not searched there; rebuild with `archive index --with-tools`.")
         response["searched_sessions"] += found["searched_sessions"]
         response["matching_sessions"] += found["matching_sessions"]
-    elif status.state != "not_configured":
+    elif status.state not in ("not_configured", "disabled"):
         archive_info["note"] = status.message
-    response["results"] = _merge_hits(
-        live_hits, archived, _bounded(limit, DEFAULT_LIMIT, MAX_LIMIT),
-        by_recency=not terms or sort_by == "recent",
-    )
-    response["providers"] = list(selected)
-    response["host"] = local
-    response["archive"] = archive_info
-    return response
+    return archived
 
 
 def _session_metadata(session: ChatSession) -> dict[str, object]:
@@ -545,16 +562,23 @@ def read_session(
             if workspace and workspace.casefold() not in session.workspace.casefold():
                 continue
             return {**_render_read(session, **options), "origin": "live", "host": local}
-    status = archive_status(archive) if include_archive else ArchiveStatus("not_configured")
+    status = archive_status(archive) if include_archive else ArchiveStatus("disabled")
     if status.ok:
-        rows = find_sessions(status.root, provider, session_id, host=host, workspace=workspace)
+        try:
+            rows = find_sessions(status.root, provider, session_id, host=host, workspace=workspace)
+        except sqlite3.Error as exc:
+            raise ValueError(f"Session not found: {provider}/{session_id}. "
+                             f"The archive index could not be read ({exc}).") from exc
         for row in rows:
-            session = load_session(status.root, row)
+            try:
+                session = load_session(status.root, row)
+            except OSError:
+                continue  # the index names a file that is gone; try the next match
             if session is not None:
                 result = {**_render_read(session, **options), "origin": "archive", "host": row["host"]}
                 if len(rows) > 1:
                     result["archive_matches"] = len(rows)
                 return result
-    elif status.state not in ("not_configured",):
+    elif status.state not in ("not_configured", "disabled"):
         raise ValueError(f"Session not found: {provider}/{session_id}. {status.message}")
     raise ValueError(f"Session not found: {provider}/{session_id}")

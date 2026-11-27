@@ -239,7 +239,7 @@ def _run_retain(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
                     older_than_days=args.older_than_days, delete=args.delete, init=args.init,
                     reindex=reindex)
     moved = sum(1 for r in report.eligible)
-    size = sum(r.unit.size for r in report.eligible if r.unit)
+    size = sum(f.size for r in report.eligible for f in r.files)
     problems = _problems(report.eligible)
     if args.json:
         print(json.dumps({

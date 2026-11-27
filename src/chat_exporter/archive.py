@@ -259,7 +259,12 @@ class Unit:
 
 
 def _tree_files(directory: Path) -> list[Path]:
-    return sorted(p for p in directory.rglob("*") if p.is_file() and not p.is_symlink())
+    """Regular files under `directory`, without following any symlink."""
+    found = []
+    for base, dirs, names in os.walk(directory, followlinks=False):
+        dirs[:] = [d for d in dirs if not (Path(base) / d).is_symlink()]
+        found += [Path(base) / n for n in names if not (Path(base) / n).is_symlink()]
+    return sorted(found)
 
 
 def _rel(path: Path, root: Path) -> str:
@@ -269,7 +274,8 @@ def _rel(path: Path, root: Path) -> str:
 def _claude_units(root: Path) -> Iterator[Unit]:
     files = sorted(p for p in root.rglob("*.jsonl") if not p.is_symlink())
     # A session's own folder (<id>/) holds its subagent transcripts and saved tool results.
-    session_dirs = {p.with_suffix("") for p in files if p.with_suffix("").is_dir()}
+    session_dirs = {p.with_suffix("") for p in files
+                    if p.with_suffix("").is_dir() and not p.with_suffix("").is_symlink()}
     for path in files:
         if any(parent in session_dirs for parent in path.parents):
             continue
@@ -455,18 +461,29 @@ def _copy_verified(src: Path, dest: Path) -> tuple[str, int, int]:
     return digest.hexdigest(), before.st_size, before.st_mtime_ns
 
 
+def _prefix_sha(path: Path, length: int) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while length > 0 and (chunk := stream.read(min(_CHUNK, length))):
+            digest.update(chunk)
+            length -= len(chunk)
+    return digest.hexdigest()
+
+
 def _backup_sqlite(src: Path, dest: Path) -> tuple[str, int, int]:
     """Consistent copy of a live SQLite file (it may be open elsewhere)."""
     before = src.stat()
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
     try:
-        with closing(sqlite3.connect(f"file:{src}?mode=ro", uri=True)) as source_db, \
+        with closing(sqlite3.connect(f"{src.as_uri()}?mode=ro", uri=True)) as source_db, \
                 closing(sqlite3.connect(tmp)) as target_db:
             source_db.backup(target_db)
         digest = sha256_file(tmp)
         if dest.is_file() and sha256_file(dest) == digest:
             return digest, dest.stat().st_size, before.st_mtime_ns
+        if dest.is_file() and tmp.stat().st_size < dest.stat().st_size:
+            raise OSError("live database is smaller than the archived copy; not replaced")
         os.chmod(tmp, 0o600)
         os.replace(tmp, dest)
     finally:
@@ -497,11 +514,12 @@ def _ingest_file(
                 if live_sha == sha256_file(dest):
                     result.status, result.sha256 = "unchanged", live_sha
                     return result
-            # The archived copy differs. Logs only grow, so a smaller source means
-            # the archive holds more than the live file: leave it alone.
-            if not sqlite_file and st.st_size < dest_size:
+            # The archived copy differs. Logs only grow, so the live file may replace
+            # it only when it still starts with every archived byte; anything else
+            # (shorter, or rewritten) would lose archived text.
+            if not sqlite_file and (st.st_size < dest_size or _prefix_sha(src, dest_size) != sha256_file(dest)):
                 result.status = "conflict"
-                result.detail = "archived copy is larger than the live file; not overwritten"
+                result.detail = "archived copy is not a prefix of the live file; not overwritten"
                 return result
             action = "update"
         else:
@@ -605,9 +623,12 @@ def _verified_for_removal(result: UnitResult, dest_dir: Path, cutoff: float) -> 
     assert unit is not None
     if not result.ok:
         return "not every file was archived"
+    boundary = unit.primary[0].parent.resolve()
     for (path, rel), file_result in zip(unit.files, result.files):
         copy = dest_dir / rel
         try:
+            if path.is_symlink() or not path.resolve().is_relative_to(boundary):
+                return f"{rel} is not a plain file inside the session's folder"
             st = path.stat()
             if (st.st_size, st.st_mtime_ns) != (file_result.size, file_result.mtime_ns):
                 return f"{rel} changed after it was read"
@@ -621,6 +642,19 @@ def _verified_for_removal(result: UnitResult, dest_dir: Path, cutoff: float) -> 
                 return f"{rel} changed while it was being checked"
         except OSError as exc:
             return f"{rel}: {exc}"
+    return ""
+
+
+def _changed_since_read(result: UnitResult) -> str:
+    """Last look just before removal: every live file is still as it was read."""
+    assert result.unit is not None
+    for (path, rel), file_result in zip(result.unit.files, result.files):
+        try:
+            st = path.stat()
+        except OSError as exc:
+            return f"{rel}: {exc}"
+        if (st.st_size, st.st_mtime_ns) != (file_result.size, file_result.mtime_ns):
+            return f"{rel} changed just before removal"
     return ""
 
 
@@ -669,6 +703,8 @@ def retain(
         return report
     if reindex is not None:
         reindex(host, [p for p, results in by_provider.items() if results])
+    if hasattr(os, "sync"):
+        os.sync()  # archived copies reach the disk before any live file is removed
     for provider, results in by_provider.items():
         dest_dir = source_dir(root, host, provider)
         for result in results:
@@ -678,8 +714,15 @@ def retain(
                 continue
             assert result.unit is not None
             stop = result.unit.primary[0].parent
-            for path, _ in result.unit.files:
-                path.unlink()
+            if (why := _changed_since_read(result)):
+                report.kept.append((result, why))
+                continue
+            try:
+                for path, _ in result.unit.files:
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                report.kept.append((result, f"could not remove every file: {exc}"))
+                continue
             for path, _ in result.unit.files:
                 _prune_empty(path.parent, stop)
             report.removed.append(result)
@@ -691,27 +734,33 @@ def retain(
 # ---------------------------------------------------------------------------
 
 def verify(root: Path, hosts: Iterable[str] | None = None) -> dict[str, object]:
-    """Re-hash every archived file against the manifest."""
-    checked = 0
+    """Re-hash every manifested file, and count raw files no manifest lists."""
+    checked = unmanifested = 0
     problems: list[dict[str, str]] = []
-    unmanifested = 0
     wanted = set(hosts or [])
-    for host_dir in sorted((root / "raw").glob("*")) if (root / "raw").is_dir() else []:
-        if not host_dir.is_dir() or (wanted and host_dir.name not in wanted):
+    listed: dict[tuple[str, str], dict[str, dict]] = {}
+    manifests = root / "manifest"
+    for path in sorted(manifests.glob("*/*.json")) if manifests.is_dir() else []:
+        host, source = path.parent.name, path.stem
+        if wanted and host not in wanted:
             continue
-        for src_dir in sorted(p for p in host_dir.iterdir() if p.is_dir()):
-            files = load_manifest(root, host_dir.name, src_dir.name)
-            for rel, entry in sorted(files.items()):
-                path = src_dir / rel
-                checked += 1
-                where = f"{host_dir.name}/{src_dir.name}/{rel}"
-                if not path.is_file():
-                    problems.append({"file": where, "problem": "missing"})
-                elif sha256_file(path) != entry.get("sha256"):
-                    problems.append({"file": where, "problem": "checksum mismatch"})
-            for path in src_dir.rglob("*"):
-                if path.is_file() and not path.name.endswith(".part") \
-                        and not path.name.upper().startswith("MANIFEST") \
-                        and path.relative_to(src_dir).as_posix() not in files:
-                    unmanifested += 1
+        files = listed[(host, source)] = load_manifest(root, host, source)
+        for rel, entry in sorted(files.items()):
+            checked += 1
+            copy = root / "raw" / host / source / rel
+            if not copy.is_file():
+                problems.append({"file": f"{host}/{source}/{rel}", "problem": "missing"})
+            elif sha256_file(copy) != entry.get("sha256"):
+                problems.append({"file": f"{host}/{source}/{rel}", "problem": "checksum mismatch"})
+    raw = root / "raw"
+    for src_dir in sorted(raw.glob("*/*")) if raw.is_dir() else []:
+        host = src_dir.parent.name
+        if not src_dir.is_dir() or (wanted and host not in wanted):
+            continue
+        files = listed.get((host, src_dir.name), {})
+        for path in src_dir.rglob("*"):
+            if path.is_file() and not path.name.endswith(".part") \
+                    and not path.name.upper().startswith("MANIFEST") \
+                    and path.relative_to(src_dir).as_posix() not in files:
+                unmanifested += 1
     return {"checked": checked, "problems": problems, "unmanifested": unmanifested}

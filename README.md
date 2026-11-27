@@ -166,8 +166,9 @@ tooling: every field above, plus tool call IDs, canonical tool names,
 per-call error flags, and raw timing values.
 
 Exporting opens source stores read-only and writes only beneath the selected
-output directory. Only `archive ingest` and `archive retain --delete` write to
-the archive, and only `retain --delete` removes anything from a live store.
+output directory. The `archive` commands write only inside the archive
+(`ingest`, `index`, and `retain --delete`, which also copies into it), and only
+`retain --delete` removes anything from a live store.
 
 ## Parquet output
 
@@ -241,7 +242,7 @@ result carries `host` and `origin` (`live` or `archive`), and the response has a
 but no index yet) or `unavailable` (configured but the folder is not there, for
 example an unmounted volume; the response says live stores only were searched, so
 an empty result is not mistaken for "never discussed"). Optional `host` restricts a
-search or a read to one machine's archived chats, and `include_archive=false`
+search or a read to one machine (its live stores count as the local host), and `include_archive=false`
 searches the live stores only. A relevance search alternates between live and
 archive hits, because their scores are not comparable; `sort_by="recent"` merges
 them by date. `read_chat_session` reads the live store first, then the archive
@@ -308,8 +309,8 @@ chat-exporter archive verify --archive <ARCHIVE>    # re-hash raw files against 
 session's companion files travel with it (a Claude session's folder of subagent
 transcripts and saved tool results; a Copilot CLI session's folder). If an
 archived copy differs from the live file, the live file replaces it only when it
-is at least as large; a smaller live file is reported as a conflict and the
-archive is left alone. `--json` lists every live file now safely archived. The
+still begins with every archived byte (the log grew); otherwise it is reported as
+a conflict and the archive is left alone. `--json` lists every live file now safely archived. The
 database-backed stores (`agy`, `opencode`) are not copied by `ingest`; place a
 copy under `raw/<host>/<source>/` and `archive index` reads it.
 

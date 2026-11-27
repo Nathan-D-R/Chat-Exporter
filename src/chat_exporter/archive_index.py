@@ -56,7 +56,7 @@ def _connect(root: Path, *, create: bool) -> sqlite3.Connection:
     path = index_path(root)
     if not create and not path.is_file():
         raise FileNotFoundError(f"no search index at {path}; run `chat-exporter archive index`")
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
     db.executescript(_SCHEMA)
     return db
@@ -143,6 +143,7 @@ def build_index(
     require_archive(root, write=False)  # never create an index in a bare or unmounted folder
     path = index_path(root)
     wanted_hosts, wanted_sources = set(hosts or ()), set(sources or ())
+    stored = False
     if path.exists():
         with closing(_connect(root, create=True)) as db:
             stored = _meta(db, "with_tools") == "1"
@@ -153,7 +154,7 @@ def build_index(
     report = {"indexed": 0, "unchanged": 0, "removed": 0, "empty": 0, "errors": [], "unknown_sources": []}
     with closing(_connect(root, create=True)) as db:
         if with_tools is None:
-            with_tools = _meta(db, "with_tools") == "1"
+            with_tools = stored  # a rebuild keeps the previous choice
         _set_meta(db, "format", str(FORMAT_VERSION))
         _set_meta(db, "with_tools", "1" if with_tools else "0")
         raw = root / "raw"
@@ -216,8 +217,9 @@ def _index_source(db: sqlite3.Connection, host: str, src_dir: Path, with_tools: 
             relpath = path.relative_to(src_dir).as_posix()
             seen.add(relpath)
             try:
-                st = path.stat()
-                sig = f"{st.st_size}:{st.st_mtime_ns}"
+                members = [m for m, _ in unit.files]
+                stats_ = [m.stat() for m in members]
+                sig = f"{len(members)}:{sum(x.st_size for x in stats_)}:{max(x.st_mtime_ns for x in stats_)}"
                 if known.get(relpath) == sig:
                     report["unchanged"] += 1
                     continue
