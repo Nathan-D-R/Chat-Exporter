@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 from .discovery import _vscode_config_roots, find_workspace_storage_dirs, get_workspace_name, list_chat_session_files
+from .io_util import open_shared_read
 from .parser import ChatSession, parse_session
 from .providers import (
     PROVIDERS,
@@ -222,7 +223,7 @@ def _write_json(path: Path, data: object) -> None:
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with open_shared_read(path, binary=True) as stream:
         while chunk := stream.read(_CHUNK):
             digest.update(chunk)
     return digest.hexdigest()
@@ -597,7 +598,7 @@ def _copy_verified(src: Path, dest: Path) -> tuple[str, int, int]:
     tmp = dest.with_name(dest.name + ".part")
     digest = hashlib.sha256()
     try:
-        with src.open("rb") as reader, tmp.open("wb") as writer:
+        with open_shared_read(src, binary=True) as reader, tmp.open("wb") as writer:
             while chunk := reader.read(_CHUNK):
                 digest.update(chunk)
                 writer.write(chunk)
@@ -618,7 +619,7 @@ def _copy_verified(src: Path, dest: Path) -> tuple[str, int, int]:
 
 def _prefix_sha(path: Path, length: int) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with open_shared_read(path, binary=True) as stream:
         while length > 0 and (chunk := stream.read(min(_CHUNK, length))):
             digest.update(chunk)
             length -= len(chunk)

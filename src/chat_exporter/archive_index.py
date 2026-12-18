@@ -7,9 +7,11 @@ user and assistant prose (and, if asked, tool output).
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
@@ -37,7 +39,17 @@ CREATE TABLE IF NOT EXISTS sessions (
     host TEXT NOT NULL, source TEXT NOT NULL, provider TEXT NOT NULL,
     workspace TEXT, session_id TEXT NOT NULL, title TEXT,
     created_ms INTEGER, last_activity_ms INTEGER, turns INTEGER,
-    relpath TEXT NOT NULL
+    relpath TEXT NOT NULL,
+    model_id TEXT,
+    api_calls INTEGER,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    ai_credits REAL,
+    cost_usd REAL,
+    usage_json TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_key ON sessions (host, source, relpath, session_id);
 CREATE INDEX IF NOT EXISTS sessions_lookup ON sessions (provider, session_id);
@@ -45,8 +57,28 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(
     title, workspace, body, tools, tokenize = 'unicode61 remove_diacritics 2'
 );
 """
+_USAGE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("model_id", "TEXT"),
+    ("api_calls", "INTEGER"),
+    ("input_tokens", "INTEGER"),
+    ("output_tokens", "INTEGER"),
+    ("cache_read_tokens", "INTEGER"),
+    ("cache_write_tokens", "INTEGER"),
+    ("reasoning_tokens", "INTEGER"),
+    ("ai_credits", "REAL"),
+    ("cost_usd", "REAL"),
+    ("usage_json", "TEXT"),
+)
 _TOOL_TEXT_LIMIT = 2_000
 _PROSE_COLUMNS = "{title workspace body}"
+
+
+def _migrate_sessions(db: sqlite3.Connection) -> None:
+    """Add usage columns to an index created before spend tracking existed."""
+    existing = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
+    for name, col_type in _USAGE_COLUMNS:
+        if name not in existing:
+            db.execute(f"ALTER TABLE sessions ADD COLUMN {name} {col_type}")
 
 
 def index_path(root: Path) -> Path:
@@ -59,7 +91,9 @@ def _connect(root: Path, *, create: bool) -> sqlite3.Connection:
         raise FileNotFoundError(f"no search index at {path}; run `chat-exporter archive index`")
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
-    db.executescript(_SCHEMA)
+    if create:
+        db.executescript(_SCHEMA)
+        _migrate_sessions(db)
     return db
 
 
@@ -101,17 +135,58 @@ def _drop_source(db: sqlite3.Connection, host: str, source: str) -> None:
     db.execute("DELETE FROM files WHERE host = ? AND source = ?", (host, source))
 
 
+def _session_usage_fields(session: ChatSession) -> tuple:
+    """Extract lightweight usage columns + JSON breakdown for index storage."""
+    usage = session.usage
+    if usage is not None:
+        payload = {
+            "has_unknown_model_cost": usage.has_unknown_model_cost,
+            "api_duration_ms": usage.api_duration_ms,
+            "tool_duration_ms": usage.tool_duration_ms,
+            "total_duration_ms": usage.total_duration_ms,
+            "by_model": [asdict(m) for m in usage.by_model],
+            "subagents": [asdict(s) for s in usage.subagents],
+        }
+        return (
+            session.model_id,
+            usage.calls,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.reasoning_tokens,
+            session.ai_credits,
+            session.cost_usd,
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        )
+    return (
+        session.model_id,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        session.ai_credits,
+        session.cost_usd,
+        "{}",
+    )
+
+
 def _add_session(
     db: sqlite3.Connection, host: str, source: str, relpath: str,
     session: ChatSession, fallback_id: str, with_tools: bool,
 ) -> None:
     session_id = session.session_id or fallback_id
     body, tools = _texts(session, with_tools)
+    usage_vals = _session_usage_fields(session)
     cursor = db.execute(
         "INSERT OR IGNORE INTO sessions (host, source, provider, workspace, session_id, title,"
-        " created_ms, last_activity_ms, turns, relpath) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        " created_ms, last_activity_ms, turns, relpath, model_id, api_calls, input_tokens,"
+        " output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ai_credits,"
+        " cost_usd, usage_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (host, source, source, session.workspace, session_id, session.title, session.created_ms,
-         session.last_activity_ms, session.turn_count, relpath),
+         session.last_activity_ms, session.turn_count, relpath, *usage_vals),
     )
     if cursor.rowcount == 0:  # the same session twice in one file
         return
@@ -382,6 +457,49 @@ def load_session(root: Path, row: sqlite3.Row) -> ChatSession | None:
                 return session
         return None
     return parser.parse(path)
+
+
+def query_usage_rows(
+    root: Path,
+    *,
+    providers: Iterable[str] | None = None,
+    workspace: str | None = None,
+    host: str | None = None,
+    session_id: str | None = None,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+) -> list[dict[str, object]]:
+    """Filtered session rows from the archive index for spend/usage aggregation.
+
+    Works on both current and pre-usage index schemas (returning None for any
+    usage columns not yet present on disk).
+    """
+    where, args = ["1=1"], []
+    chosen = list(providers or ())
+    if chosen:
+        where.append(f"provider IN ({','.join('?' * len(chosen))})")
+        args += chosen
+    if workspace:
+        where.append("instr(lower(workspace), lower(?)) > 0")
+        args.append(workspace)
+    if host:
+        where.append("host = ?")
+        args.append(host)
+    if session_id:
+        where.append("session_id = ?")
+        args.append(session_id)
+    if since_ms is not None:
+        where.append("created_ms >= ?")
+        args.append(since_ms)
+    if until_ms is not None:
+        where.append("created_ms <= ?")
+        args.append(until_ms)
+    clause = " AND ".join(where)
+    with closing(_connect(root, create=False)) as db:
+        rows = db.execute(
+            f"SELECT * FROM sessions WHERE {clause} ORDER BY created_ms DESC", args
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def stats(root: Path) -> dict[str, object]:

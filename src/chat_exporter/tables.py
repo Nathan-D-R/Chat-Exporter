@@ -10,11 +10,12 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .io_util import open_shared_read
 from .parser import ChatRequest, ChatSession, ToolCall, _epoch_ms
 from .renderer import DEFAULT_MAX_TOOL_OUTPUT, _truncate
 
@@ -28,6 +29,9 @@ SESSION_COLUMNS: dict[str, str] = {
     "n_tool_errors": "int", "models": "list[str]",
     "first_turn_utc": "datetime", "last_turn_utc": "datetime",
     "input_tokens": "int", "completion_tokens": "int",
+    "cache_read_tokens": "int", "cache_write_tokens": "int", "reasoning_tokens": "int",
+    "api_calls": "int", "ai_credits": "float", "cost_usd": "float",
+    "n_subagents": "int", "usage_json": "str",
 }
 
 TURN_COLUMNS: dict[str, str] = {
@@ -42,6 +46,7 @@ TURN_COLUMNS: dict[str, str] = {
     "total_elapsed_ms": "int", "first_progress_ms": "int", "error_code": "str",
     "error_message": "str", "is_incomplete": "bool", "stop_reason": "str",
     "context_files": "list[str]", "edited_files": "list[str]",
+    "ai_credits": "float", "cost_usd": "float",
 }
 
 TOOL_CALL_COLUMNS: dict[str, str] = {
@@ -153,6 +158,8 @@ def turn_row(
         "stop_reason": req.stop_reason,
         "context_files": list(req.context_files),
         "edited_files": req.all_edited_files,
+        "ai_credits": req.ai_credits,
+        "cost_usd": req.cost_usd,
     }
 
 
@@ -389,7 +396,7 @@ def read_events(path: Path) -> tuple[list[tuple[int, dict[str, Any]]], int]:
     objects, and the count of blank or unparsable lines that were skipped."""
     events: list[tuple[int, dict[str, Any]]] = []
     skipped = 0
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
+    with open_shared_read(path) as handle:
         for index, line in enumerate(handle):
             line = line.strip()
             try:
@@ -403,15 +410,47 @@ def read_events(path: Path) -> tuple[list[tuple[int, dict[str, Any]]], int]:
     return events, skipped
 
 
+def _usage_breakdown_json(session: ChatSession) -> str:
+    usage = session.usage
+    if usage is None or (not usage.by_model and not usage.subagents):
+        return ""
+    payload = {
+        "by_model": [asdict(m) for m in usage.by_model],
+        "subagents": [asdict(s) for s in usage.subagents],
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
 def session_row(session: ChatSession, turns: list[dict[str, Any]]) -> dict[str, Any]:
     models: dict[str, None] = {}
     for turn in turns:
         name = turn["resolved_model"] or turn["model_id"]
         if name:
             models.setdefault(name, None)
+    if session.usage:
+        for m in session.usage.by_model:
+            if m.model and m.model != "unknown":
+                models.setdefault(m.model, None)
     if not models and session.model_id:
         models[session.model_id] = None
     stamps = [r.timestamp_ms for r in session.requests if r.timestamp_ms]
+    usage = session.usage
+    if usage is not None:
+        in_tok: int | None = usage.input_tokens
+        out_tok: int | None = usage.output_tokens
+        cr_tok: int | None = usage.cache_read_tokens
+        cw_tok: int | None = usage.cache_write_tokens
+        reas_tok: int | None = usage.reasoning_tokens
+        api_calls: int | None = usage.calls
+        n_subagents = len(usage.subagents)
+    else:
+        in_tok = _sum_or_none([t["input_tokens"] for t in turns])
+        out_tok = _sum_or_none([t["completion_tokens"] for t in turns])
+        cr_tok = _sum_or_none([t["cache_read_tokens"] for t in turns])
+        cw_tok = _sum_or_none([t["cache_write_tokens"] for t in turns])
+        reas_tok = _sum_or_none([t["reasoning_tokens"] for t in turns])
+        api_calls = None
+        n_subagents = sum(t["n_subagent_calls"] for t in turns)
     return {
         "session_id": session.session_id,
         "provider": session.provider,
@@ -431,8 +470,16 @@ def session_row(session: ChatSession, turns: list[dict[str, Any]]) -> dict[str, 
         "models": list(models),
         "first_turn_utc": _utc(min(stamps)) if stamps else None,
         "last_turn_utc": _utc(max(stamps)) if stamps else None,
-        "input_tokens": _sum_or_none([t["input_tokens"] for t in turns]),
-        "completion_tokens": _sum_or_none([t["completion_tokens"] for t in turns]),
+        "input_tokens": in_tok,
+        "completion_tokens": out_tok,
+        "cache_read_tokens": cr_tok,
+        "cache_write_tokens": cw_tok,
+        "reasoning_tokens": reas_tok,
+        "api_calls": api_calls,
+        "ai_credits": session.ai_credits,
+        "cost_usd": session.cost_usd,
+        "n_subagents": n_subagents,
+        "usage_json": _usage_breakdown_json(session),
     }
 
 
@@ -487,7 +534,7 @@ def _polars_schema(columns: dict[str, str]) -> dict[str, Any]:
     import polars as pl
 
     dtypes = {
-        "str": pl.String, "int": pl.Int64, "bool": pl.Boolean,
+        "str": pl.String, "int": pl.Int64, "float": pl.Float64, "bool": pl.Boolean,
         "datetime": pl.Datetime("us", "UTC"), "list[str]": pl.List(pl.String),
     }
     return {name: dtypes[kind] for name, kind in columns.items()}

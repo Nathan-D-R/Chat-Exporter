@@ -25,12 +25,19 @@ The three Copilot entries are separate products with separate stores: the VS Cod
 extension, the standalone CLI and the desktop app. Exporting one does not cover
 the others, and all are included by default.
 
-For the CLI, the event log carries the conversation and its tool calls while a
-sqlite index alongside it carries per-turn tokens and timing; builds older than
-usage tracking still export, without those figures. AGY is decoded directly from
-its read-only SQLite/protobuf store. OpenCode support handles both its legacy
-JSON layout and current `opencode*.db` store. Provider formats are not stable
-public interchange formats, so test an export after upgrading a client.
+For the CLI and desktop app, the event log carries the conversation, tool calls,
+per-call `session.usage_record` credits (`1 AI credit = 1e9 nano AIU = $0.01`, with
+`model.model_call_success` fallback), and `subagent.started` attribution, while the
+sqlite index alongside it carries per-turn timing and token fallback for older builds.
+Claude Code parses `cost-state` snapshots and rolls up subagent transcripts (with
+optional `.meta.json` metadata). AGY is decoded from its read-only SQLite/protobuf
+store and enriched with per-step tokens and models from `transcript.jsonl` when
+present. OpenCode support handles its legacy JSON layout, legacy SQLite tables, and
+current `session_v2` / `session_message` / `session_part` tables including USD cost
+and token totals. Live JSONL reads open files with shared read/write/delete access
+and skip incomplete trailing lines so active clients are never blocked. Provider
+formats are not stable public interchange formats, so test an export after upgrading
+a client.
 
 ## Installation
 
@@ -116,7 +123,24 @@ chat-exporter --no-tools --no-metrics --no-file-edits
 # Export a store from somewhere other than the current home: one copied out
 # of a container, restored from a backup, or belonging to another user
 chat-exporter --root copilot-cli=<BACKUP_ROOT>/.copilot
+
+# One-shot CLI subcommands (same archive-first behavior as the MCP server,
+# without running a long-lived MCP process)
+chat-exporter search "ledger rounding" --provider claude --recent-days 14
+chat-exporter read claude <SESSION_ID> --detail standard --max-chars 12000
+chat-exporter usage --recent-days 30 --group-by provider
+chat-exporter usage --provider copilot-cli --group-by subagent --json
 ```
+
+### One-shot CLI subcommands
+
+In addition to exporting files and managing the archive, `chat-exporter` provides
+three read-only CLI subcommands that wrap the same search, read, and usage
+analysis logic as the MCP server:
+
+- `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--limit`, `--sort-by relevance|recent`, `--include-tool-output`, `--no-archive`, `--json`).
+- `chat-exporter read <PROVIDER> <SESSION_ID>`: print a bounded transcript (`--detail condensed|standard|full`, `--max-chars`, `--page`, `--from-start`, `--host`, `--no-archive`, `--json`).
+- `chat-exporter usage`: summarize API calls, tokens, AI credits, USD spend, and subagent usage (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--session-id`, `--group-by session|model|provider|subagent|day`, `--limit`, `--root NAME=PATH`, `--no-archive`, `--json`).
 
 ## Output
 
@@ -181,8 +205,8 @@ files:
 
 | File | One row is |
 |---|---|
-| `sessions.parquet` | a session: identity, workspace, models used, turn and tool-call counts, first and last turn times, token sums |
-| `turns.parquet` | a user request and its response: text, model, mode, timing, token counts, errors, context and edited files |
+| `sessions.parquet` | a session: identity, workspace, models used, turn and tool-call counts, first and last turn times, cumulative token totals (`input_tokens`, `completion_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`), `api_calls`, `ai_credits`, `cost_usd`, `n_subagents`, and `usage_json` (per-model and per-subagent breakdown) |
+| `turns.parquet` | a user request and its response: text, model, mode, timing, token counts, `ai_credits`, `cost_usd`, errors, context and edited files |
 | `tool_calls.parquet` | a tool call within a turn, ordered by `turn_index` and `call_index`; `part_index` places it among the turn's response parts. For GitHub Copilot CLI and desktop sessions, a failed call also fills `error_code`, `error_message`, `failure_category` and `failure_stage`, and every completed call records `context_tokens` and `context_limit` (the context size when it ran) |
 | `events.parquet` | a line of a session's `events.jsonl` (GitHub Copilot CLI and desktop only): event type and time, ids, the sorted keys of `data`, and `data` as JSON cut to 4,000 characters (`data_chars` keeps the full length). `scalars_json` is never cut: the top-level `data` entries that are a bool, a number or a string of at most 300 characters. `nested_json` holds the scalar leaves of `data.result`, `data.error` and `data.assistedApprovalAssessment` |
 | `permissions.parquet` | a `permission.requested` event joined to its `permission.completed` event by `requestId`: kind, command, path or URL, tool, the decision (`result_kind`, `decision_source`) and `wait_ms`, plus the request's `agent_mode`, `permission_mode`, `recovery_episode_id` and `assisted_assessment_json` (cut to 1,000 characters), `approved` and `outcome` (`approved`, `approved_saved`, `denied_by_user`, `denied_unattended`, `cancelled`, `pending` or `other`); the completion columns are empty and `outcome` is `pending` for a request that was never decided |
@@ -270,8 +294,18 @@ provider names (`copilot`, `copilot-cli`, `copilot-desktop`, `claude`, `codex`,
 `agy`, or `opencode`) or a workspace substring. Use `recent_days` to restrict results to
 sessions created in the last N days. Omit the query to browse the most recent
 sessions, with `limit` controlling how many are returned; use `sort_by="recent"`
-to order a matching query by recency instead of relevance. The tools do not modify
-the chat stores.
+to order a matching query by recency instead of relevance.
+
+`analyze_chat_usage` summarizes API calls, token counts (input, output, cache read,
+cache write, reasoning), AI credits, USD spend, and subagent usage across live and
+archived sessions. It supports `providers`, `workspace`, `host`, `recent_days`,
+`since` / `until` (ISO date or datetime, UTC), `session_id`, `include_archive`,
+`limit`, and `group_by` (`provider`, `model`, `session`, `subagent`, or `day`).
+It returns overall `totals`, bounded `groups`, `top_sessions`, archive status, and
+explicit `notes` when a provider reports tokens only (leaving `cost_usd` null
+rather than fabricating dollar amounts) or when the archive is unavailable. The
+archive index caches lightweight usage summaries per session and migrates older
+indexes automatically on rebuild or update. The tools do not modify the chat stores.
 
 ## Archive
 

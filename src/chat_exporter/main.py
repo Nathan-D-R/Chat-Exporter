@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sqlite3
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from .archive import ARCHIVE_ENV
 from .providers import PROVIDERS, DiscoveredSession, discover
 from .renderer import (
     DEFAULT_MAX_TOOL_OUTPUT,
@@ -14,13 +17,16 @@ from .renderer import (
     render_session_json,
     safe_filename,
 )
+from .search import DEFAULT_LIMIT, DEFAULT_MAX_CHARS, read_session, search_history
 from .tables import TableRows, write_parquet
+from .usage import DEFAULT_USAGE_LIMIT, GROUP_BY_VALUES, analyze_usage
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="chat-exporter",
-        description="Export local AI coding chat sessions to Markdown files.",
+        description="Export local AI coding chat sessions to Markdown, JSON, or Parquet.",
+        epilog="Subcommands: search, read, usage, archive (run `chat-exporter <subcommand> --help`).",
     )
     parser.add_argument("--output-dir", "-o", default="./export", metavar="PATH")
     parser.add_argument("--provider", action="append", choices=PROVIDERS, default=[],
@@ -214,11 +220,228 @@ def _run_export_parquet(
     print(f"\nDone. {exported} session(s) exported, {skipped} skipped.")
 
 
-def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] == "archive":
-        from .archive_cli import main as archive_main
+def _fmt_usd(value: float | None) -> str:
+    return "-" if value is None else f"${value:.4f}" if value < 1 else f"${value:.2f}"
 
-        sys.exit(archive_main(sys.argv[2:]))
+
+def _fmt_credits(value: float | None) -> str:
+    return "-" if value is None else f"{value:.2f}"
+
+
+def _run_search_cmd(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="chat-exporter search",
+        description="Search past local coding chats or browse recent sessions.",
+    )
+    parser.add_argument("query", nargs="*", help="Words that must all appear; omit to browse recent sessions")
+    parser.add_argument("--provider", action="append", choices=PROVIDERS, default=[])
+    parser.add_argument("-w", "--workspace")
+    parser.add_argument("--host", help="Only sessions from this host")
+    parser.add_argument("--recent-days", type=int, metavar="N")
+    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
+    parser.add_argument("--sort-by", "--sort", dest="sort_by",
+                        choices=("relevance", "recent"), default="relevance")
+    parser.add_argument("--include-tool-output", action="store_true")
+    parser.add_argument("--archive", metavar="PATH",
+                        help=f"Archive root (default: ${ARCHIVE_ENV}, else the per-user data folder)")
+    parser.add_argument("--no-archive", action="store_true",
+                        help="Do not use the archive; scan live stores only")
+    parser.add_argument("--no-sync", action="store_true",
+                        help="Read the archive as it is without syncing first")
+    parser.add_argument("--json", action="store_true", help="Print the result as JSON")
+    args = parser.parse_args(argv)
+    result = search_history(
+        " ".join(args.query),
+        providers=args.provider or None,
+        workspace=args.workspace,
+        limit=args.limit,
+        include_tool_output=args.include_tool_output,
+        recent_days=args.recent_days,
+        sort_by=args.sort_by,
+        host=args.host,
+        archive=args.archive,
+        include_archive=not args.no_archive,
+        sync=not args.no_sync,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+        return 0
+    lines = []
+    for hit in result["results"]:
+        when = (hit["created_at"] or "")[:10]
+        lines.append(f"[{hit['origin']} {hit['host']} {hit['provider']}] {when}  {hit['title']}")
+        lines.append(f"    {hit['session_id']}  ({hit['workspace']}, {hit['turns']} turns)")
+        if hit["snippet"]:
+            lines.append(f"    {hit['snippet']}")
+    lines.append(f"{result['matching_sessions']} matching of {result['searched_sessions']} session(s) searched.")
+    note = result["archive"].get("note")
+    if note:
+        lines.append(str(note))
+    print("\n".join(lines))
+    return 0
+
+
+def _run_read_cmd(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="chat-exporter read",
+        description="Read a bounded transcript for one chat session.",
+    )
+    parser.add_argument("provider", choices=PROVIDERS)
+    parser.add_argument("session_id")
+    parser.add_argument("-w", "--workspace")
+    parser.add_argument("--detail", choices=("condensed", "standard", "full"), default="condensed")
+    parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
+    parser.add_argument("--max-tool-output", type=int, default=DEFAULT_MAX_TOOL_OUTPUT)
+    parser.add_argument("--page", type=int, default=0)
+    parser.add_argument("--from-start", action="store_true",
+                        help="Keep the first turns instead of the last")
+    parser.add_argument("--host", help="Read this host's archived copy")
+    parser.add_argument("--archive", metavar="PATH",
+                        help=f"Archive root (default: ${ARCHIVE_ENV}, else the per-user data folder)")
+    parser.add_argument("--no-archive", action="store_true",
+                        help="Do not use the archive; scan live stores only")
+    parser.add_argument("--no-sync", action="store_true",
+                        help="Read the archive as it is without syncing first")
+    parser.add_argument("--json", action="store_true", help="Print the result as JSON")
+    args = parser.parse_args(argv)
+    result = read_session(
+        args.provider,
+        args.session_id,
+        workspace=args.workspace,
+        max_chars=args.max_chars,
+        max_tool_output=args.max_tool_output,
+        detail=args.detail,
+        from_end=not args.from_start,
+        page=args.page,
+        host=args.host,
+        archive=args.archive,
+        include_archive=not args.no_archive,
+        sync=not args.no_sync,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+    else:
+        print(result["content"], end="")
+        if result["truncated"]:
+            print(f"[page {result['page']} of {result['pages']}]", file=sys.stderr)
+    return 0
+
+
+def _group_label(group_by: str, row: dict) -> str:
+    if group_by == "provider":
+        return str(row.get("provider") or "")
+    if group_by == "model":
+        return str(row.get("model") or "")
+    if group_by == "day":
+        return str(row.get("day") or "")
+    if group_by == "session":
+        title = str(row.get("title") or "")[:40]
+        return f"{row.get('provider')}/{row.get('session_id')} ({title})"
+    if group_by == "subagent":
+        if "agent_id" in row:
+            name = row.get("agent_name") or row.get("agent_type") or row.get("agent_id")
+            return f"{name} [{row.get('model') or 'unknown'}] ({row.get('agent_id')})"
+        return f"{row.get('provider')}:{row.get('subagent')} [{row.get('model') or 'unknown'}]"
+    return ""
+
+
+def _run_usage_cmd(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="chat-exporter usage",
+        description="Analyze API calls, token counts, AI credits, USD spend, and subagent usage.",
+    )
+    parser.add_argument("--provider", action="append", choices=PROVIDERS, default=[])
+    parser.add_argument("-w", "--workspace")
+    parser.add_argument("--host")
+    parser.add_argument("--recent-days", type=int, metavar="N")
+    parser.add_argument("--since", metavar="DATE", help="ISO date (YYYY-MM-DD) or datetime (UTC)")
+    parser.add_argument("--until", metavar="DATE", help="ISO date (YYYY-MM-DD) or datetime (UTC)")
+    parser.add_argument("--session-id", metavar="ID")
+    parser.add_argument("--group-by", choices=GROUP_BY_VALUES, default="provider")
+    parser.add_argument("--limit", type=int, default=DEFAULT_USAGE_LIMIT)
+    parser.add_argument("--archive", metavar="PATH",
+                        help=f"Archive root (default: ${ARCHIVE_ENV}, else the per-user data folder)")
+    parser.add_argument("--no-archive", action="store_true",
+                        help="Do not use the archive; scan live stores only")
+    parser.add_argument("--no-sync", action="store_true",
+                        help="Read the archive as it is without syncing first")
+    parser.add_argument("--root", action="append", default=[], metavar="NAME=PATH", dest="roots",
+                        help="Read a provider's store from PATH instead of its default; repeatable")
+    parser.add_argument("--json", action="store_true", help="Print the result as JSON")
+    args = parser.parse_args(argv)
+    roots = _parse_roots(parser, args.roots) if args.roots else None
+    result = analyze_usage(
+        providers=args.provider or None,
+        workspace=args.workspace,
+        host=args.host,
+        recent_days=args.recent_days,
+        since=args.since,
+        until=args.until,
+        session_id=args.session_id,
+        group_by=args.group_by,
+        limit=args.limit,
+        archive=args.archive,
+        include_archive=not args.no_archive,
+        sync=not args.no_sync,
+        roots=roots,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+        return 0
+    totals = result["totals"]
+    lines = [
+        f"Totals: {totals['sessions']} session(s), {totals['calls']:,} call(s), "
+        f"{totals['total_tokens']:,} tokens "
+        f"(in={totals['input_tokens']:,}, out={totals['output_tokens']:,}, "
+        f"cache_r={totals['cache_read_tokens']:,}, cache_w={totals['cache_write_tokens']:,}, "
+        f"reas={totals['reasoning_tokens']:,}), "
+        f"credits={_fmt_credits(totals['ai_credits'])}, cost={_fmt_usd(totals['cost_usd'])}",
+    ]
+    groups = result["groups"]
+    if groups:
+        lines.append(f"\nBy {result['group_by']} ({len(groups)} of {result['total_groups']}):")
+        for row in groups:
+            label = _group_label(result["group_by"], row)
+            extra = f"runs={row['runs']} " if "runs" in row else ""
+            lines.append(
+                f"  {label}: {extra}calls={row['calls']:,} tokens={row['total_tokens']:,} "
+                f"credits={_fmt_credits(row.get('ai_credits'))} cost={_fmt_usd(row.get('cost_usd'))}"
+            )
+    if result["group_by"] != "session" and result["top_sessions"]:
+        lines.append("\nTop sessions:")
+        for row in result["top_sessions"][:5]:
+            lines.append(
+                f"  [{row['provider']}] {row['session_id']} ({row['workspace']}) "
+                f"cost={_fmt_usd(row.get('cost_usd'))} credits={_fmt_credits(row.get('ai_credits'))} "
+                f"tokens={row['total_tokens']:,}  {row['title'][:50]}"
+            )
+    for note in result["notes"]:
+        lines.append(f"\nNote: {note}")
+    print("\n".join(lines))
+    return 0
+
+
+def main() -> None:
+    if len(sys.argv) > 1:
+        sub = sys.argv[1]
+        if sub == "archive":
+            from .archive_cli import main as archive_main
+
+            sys.exit(archive_main(sys.argv[2:]))
+        if sub in ("search", "read", "usage"):
+            runners = {
+                "search": _run_search_cmd,
+                "read": _run_read_cmd,
+                "usage": _run_usage_cmd,
+            }
+            try:
+                sys.exit(runners[sub](sys.argv[2:]))
+            except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                sys.exit(1)
+            except BrokenPipeError:
+                sys.stdout.close()
+                sys.exit(0)
     parser = _build_parser()
     args = parser.parse_args()
     if args.min_messages < 0:

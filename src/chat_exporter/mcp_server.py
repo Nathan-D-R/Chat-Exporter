@@ -11,6 +11,7 @@ from chat_exporter.search import (
     read_session,
     search_history,
 )
+from chat_exporter.usage import DEFAULT_USAGE_LIMIT, analyze_usage
 
 mcp = FastMCP(
     "chat-history",
@@ -18,7 +19,9 @@ mcp = FastMCP(
         "Search the local history of AI coding chats captured by Copilot Chat, "
         "Copilot CLI, Claude Code, Codex, AGY, and OpenCode. Use search_chat_history "
         "first with distinctive words from the user's question, then use "
-        "read_chat_session to inspect a matching transcript. The tools never change the chat stores. "
+        "read_chat_session to inspect a matching transcript, or use "
+        "analyze_chat_usage to summarize token counts, AI credits, USD spend, "
+        "and subagent usage across sessions. The tools never change the chat stores. "
         "They run against a local archive of the chat stores, which is kept up to date "
         "automatically (a session from the last minute may not be in it yet; pass "
         "include_archive=False to scan the live stores directly). Every result says its "
@@ -149,6 +152,45 @@ def read_chat_session(
         from_end=from_end,
         page=page,
         host=host,
+        include_archive=include_archive,
+    )
+
+
+@mcp.tool()
+def analyze_chat_usage(
+    providers: list[str] | None = None,
+    workspace: str | None = None,
+    host: str | None = None,
+    recent_days: int | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    session_id: str | None = None,
+    group_by: Literal["session", "model", "provider", "subagent", "day"] = "provider",
+    limit: int = DEFAULT_USAGE_LIMIT,
+    include_archive: bool = True,
+) -> dict[str, Any]:
+    """Summarize API calls, token counts, AI credits, USD spend, and subagent usage.
+
+    Provider names are copilot, copilot-cli, copilot-desktop, agy, claude,
+    codex, and opencode. Omit providers to cover all supported stores.
+    Filter by workspace substring, host name, recent_days, ISO date/datetime
+    bounds (since/until), or an exact session_id.
+
+    group_by controls the breakdown: "provider" (default), "model", "session",
+    "subagent", or "day". Returns overall totals, bounded per-group rows,
+    top_sessions by spend/tokens, archive status, and notes when a provider
+    reports tokens only (no dollar cost) or when the archive is unavailable.
+    """
+    return analyze_usage(
+        providers=providers,
+        workspace=workspace,
+        host=host,
+        recent_days=recent_days,
+        since=since,
+        until=until,
+        session_id=session_id,
+        group_by=group_by,
+        limit=limit,
         include_archive=include_archive,
     )
 

@@ -30,6 +30,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .io_util import open_shared_read
+
+NANO_AIU_PER_CREDIT = 1_000_000_000
+USD_PER_AI_CREDIT = 0.01
+
 
 # ---------------------------------------------------------------------------
 # Value helpers
@@ -94,6 +99,63 @@ class SubagentCall:
     prompt: str = ""
     model_name: str = ""
     result: str = ""
+
+
+@dataclass
+class ModelUsage:
+    """Cumulative API usage for one model within a session."""
+    model: str
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+    ai_credits: float | None = None
+    cost_usd: float | None = None
+
+
+@dataclass
+class SubagentUsage:
+    """Usage rollup for one subagent spawned within a session."""
+    agent_id: str
+    agent_name: str = ""
+    agent_type: str = ""
+    description: str = ""
+    model: str = ""
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+    ai_credits: float | None = None
+    cost_usd: float | None = None
+
+
+@dataclass
+class UsageSummary:
+    """Session-level spend and cumulative billed token totals.
+
+    Unlike per-turn `ChatRequest.input_tokens` and `cache_read_tokens` (which
+    capture one call's context size), `UsageSummary` stores cumulative billed
+    tokens, API call counts, AI credits, and dollar cost across the session.
+    `ai_credits` and `cost_usd` remain None when the provider does not report them.
+    """
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+    ai_credits: float | None = None
+    cost_usd: float | None = None
+    api_duration_ms: int | None = None
+    tool_duration_ms: int | None = None
+    total_duration_ms: int | None = None
+    has_unknown_model_cost: bool = False
+    by_model: list[ModelUsage] = field(default_factory=list)
+    subagents: list[SubagentUsage] = field(default_factory=list)
 
 
 @dataclass
@@ -169,6 +231,8 @@ class ChatRequest:
     elapsed_ms: int | None = None
     total_elapsed_ms: int | None = None
     first_progress_ms: int | None = None
+    ai_credits: float | None = None
+    cost_usd: float | None = None
     # outcome
     error_code: str = ""
     error_message: str = ""
@@ -224,6 +288,30 @@ class ChatSession:
     agent_version: str = ""
     cwd: str = ""
     git_branch: str = ""
+    usage: UsageSummary | None = None
+
+    @property
+    def cost_usd(self) -> float | None:
+        if self.usage is not None and self.usage.cost_usd is not None:
+            return self.usage.cost_usd
+        present = [r.cost_usd for r in self.requests if r.cost_usd is not None]
+        return sum(present) if present else None
+
+    @property
+    def ai_credits(self) -> float | None:
+        if self.usage is not None and self.usage.ai_credits is not None:
+            return self.usage.ai_credits
+        present = [r.ai_credits for r in self.requests if r.ai_credits is not None]
+        return sum(present) if present else None
+
+    @property
+    def total_calls(self) -> int:
+        if self.usage is not None and self.usage.calls:
+            return self.usage.calls
+        return sum(
+            1 for r in self.requests
+            if r.response_parts or r.completion_tokens is not None or r.input_tokens is not None
+        )
 
     @property
     def created_at(self) -> datetime:
@@ -629,10 +717,58 @@ def _apply_update(
 # Public parse function
 # ---------------------------------------------------------------------------
 
+def _copilot_extension_usage(requests: list[ChatRequest], default_model: str) -> UsageSummary | None:
+    """Build a UsageSummary from VS Code Copilot Chat turns when token metrics exist."""
+    by_model: dict[str, ModelUsage] = {}
+    calls = in_tok = out_tok = cr_tok = cw_tok = reas_tok = 0
+    has_tokens = False
+    for req in requests:
+        if (
+            req.input_tokens is None
+            and req.completion_tokens is None
+            and req.cache_read_tokens is None
+            and req.cache_write_tokens is None
+            and req.reasoning_tokens is None
+        ):
+            continue
+        has_tokens = True
+        calls += 1
+        model_name = req.resolved_model or req.model_id or default_model or "unknown"
+        entry = by_model.setdefault(model_name, ModelUsage(model=model_name))
+        entry.calls += 1
+        i = req.input_tokens or 0
+        o = req.completion_tokens or 0
+        cr = req.cache_read_tokens or 0
+        cw = req.cache_write_tokens or 0
+        rs = req.reasoning_tokens or 0
+        entry.input_tokens += i
+        entry.output_tokens += o
+        entry.cache_read_tokens += cr
+        entry.cache_write_tokens += cw
+        entry.reasoning_tokens += rs
+        in_tok += i
+        out_tok += o
+        cr_tok += cr
+        cw_tok += cw
+        reas_tok += rs
+    if not has_tokens:
+        return None
+    return UsageSummary(
+        calls=calls,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_tokens=cr_tok,
+        cache_write_tokens=cw_tok,
+        reasoning_tokens=reas_tok,
+        by_model=list(by_model.values()),
+    )
+
+
 def parse_session(path: Path) -> ChatSession | None:
     """Parse a .jsonl chat session file and return a ChatSession, or None if empty."""
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with open_shared_read(path) as handle:
+            lines = handle.read().splitlines()
     except OSError:
         return None
 
@@ -682,6 +818,7 @@ def parse_session(path: Path) -> ChatSession | None:
         requests=requests,
         responder=str(state.get("responderUsername") or ""),
         agent_version=next((r.agent_version for r in requests if r.agent_version), ""),
+        usage=_copilot_extension_usage(requests, model_id),
     )
 
 
