@@ -53,6 +53,10 @@ class _SessionUsageRecord:
 
     @property
     def total_tokens(self) -> int:
+        """Sum of all reported token buckets (input + output + cache_read +
+        cache_write + reasoning). Note that some providers report inclusive
+        sub-buckets (e.g. cached input inside input_tokens, or reasoning inside
+        output_tokens), so inspect individual buckets for exact billing math."""
         return (
             self.input_tokens
             + self.output_tokens
@@ -557,6 +561,11 @@ def _aggregate_records(
             f"{unknown_cost_sessions} session(s) reported an unknown model cost flag; "
             "cost_usd may be partial for those sessions."
         )
+    if totals["cache_read_tokens"] or totals["reasoning_tokens"]:
+        notes.append(
+            "total_tokens sums all reported token buckets; some providers report "
+            "cached or reasoning tokens inclusively inside input_tokens/output_tokens."
+        )
 
     return {
         "group_by": group_by,
@@ -630,8 +639,15 @@ def analyze_usage(
     sync: bool = True,
     roots: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
-    """Analyze spend, AI credits, token counts, and subagent usage across chat stores."""
-    selected = _validate_providers(providers)
+    """Analyze spend, AI credits, token counts, and subagent usage across chat stores.
+
+    When `roots` is provided without explicit `providers`, scanning is scoped to
+    `roots.keys()` so unrelated default stores on disk are not read.
+    `total_tokens` is the sum of reported token buckets (`input + output +
+    cache_read + cache_write + reasoning`); check individual buckets when
+    comparing providers whose cached or reasoning counts overlap input/output.
+    """
+    selected = _validate_providers(providers if providers is not None else (list(roots.keys()) if roots else None))
     if group_by not in GROUP_BY_VALUES:
         raise ValueError(f"group_by must be one of: {', '.join(GROUP_BY_VALUES)}")
     bounded_limit = _bounded(limit, DEFAULT_USAGE_LIMIT, MAX_USAGE_LIMIT)
@@ -727,7 +743,7 @@ def analyze_usage(
                     if rec is None:
                         try:
                             loaded = load_session(status.root, row)
-                        except OSError:
+                        except (OSError, sqlite3.Error):
                             loaded = None
                         if loaded is not None:
                             rec = _record_from_session(loaded, str(row["host"]), "archive")

@@ -20,7 +20,7 @@ from .parser import ChatRequest, ChatSession, ToolCall, _epoch_ms
 from .renderer import DEFAULT_MAX_TOOL_OUTPUT, _truncate
 
 # Column names and types per table. Type names map to polars dtypes in
-# `_polars_schema`: str, int, bool, datetime (UTC), list[str].
+# `_polars_schema`: str, int, float, bool, datetime (UTC), list[str].
 SESSION_COLUMNS: dict[str, str] = {
     "session_id": "str", "provider": "str", "workspace": "str", "title": "str",
     "created_utc": "datetime", "model_id": "str", "responder": "str",
@@ -442,7 +442,7 @@ def session_row(session: ChatSession, turns: list[dict[str, Any]]) -> dict[str, 
         cw_tok: int | None = usage.cache_write_tokens
         reas_tok: int | None = usage.reasoning_tokens
         api_calls: int | None = usage.calls
-        n_subagents = len(usage.subagents)
+        n_subagents = len(usage.subagents) if usage.subagents else sum(t["n_subagent_calls"] for t in turns)
     else:
         in_tok = _sum_or_none([t["input_tokens"] for t in turns])
         out_tok = _sum_or_none([t["completion_tokens"] for t in turns])

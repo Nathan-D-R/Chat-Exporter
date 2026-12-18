@@ -197,6 +197,50 @@ class OpenCodeV2Tests(unittest.TestCase):
             self.assertAlmostEqual(v1.cost_usd, 0.012)
             self.assertEqual(v1.usage.calls, 1)
 
+    def test_opencode_session_v2_null_data_rows_do_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = sqlite3.connect(root / "opencode.db")
+            db.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT,"
+                " version TEXT, cost REAL, model TEXT, time_created INTEGER)"
+            )
+            db.execute(
+                "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT,"
+                " seq INTEGER, time_created INTEGER, data TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER,"
+                " type TEXT, call_id TEXT, data TEXT)"
+            )
+            db.execute(
+                "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)",
+                ("v2-nulls", "/work/nulls", "Null Safe", "2.0", 0.01, '{"id":"m1"}', 1_775_000_000_000),
+            )
+            db.executemany(
+                "INSERT INTO session_message VALUES (?,?,?,?,?,?)",
+                [
+                    ("m0", "v2-nulls", "user", 0, 1, None),
+                    ("m1", "v2-nulls", "user", 1, 2, json.dumps({"text": "still works"})),
+                    ("m2", "v2-nulls", "assistant", 2, 3, None),
+                    ("m3", "v2-nulls", "assistant", 3, 4, json.dumps({"cost": 0.01})),
+                ],
+            )
+            db.executemany(
+                "INSERT INTO session_part VALUES (?,?,?,?,?,?)",
+                [
+                    ("m3", "v2-nulls", 0, "text", None, None),
+                    ("m3", "v2-nulls", 1, "text", None, json.dumps({"type": "text", "text": "ok"})),
+                ],
+            )
+            db.commit()
+            db.close()
+
+            discovered = list(discover_opencode(root))
+            self.assertEqual(len(discovered), 1)
+            self.assertEqual(discovered[0].error, "")
+            self.assertEqual(discovered[0].session.requests[0].assistant_text, "ok")
+
 
 class ClaudeUsageTests(unittest.TestCase):
     def test_claude_cost_state_and_subagents(self):
@@ -226,6 +270,13 @@ class ClaudeUsageTests(unittest.TestCase):
                               "cache_read_input_tokens": 400, "cache_creation_input_tokens": 50,
                               "output_tokens_details": {"thinking_tokens": 15}},
                     "content": [{"type": "text", "text": "found it"}]}},
+                # Assistant records lacking `usage` must not overwrite sub_m1 or inflate calls.
+                {"type": "assistant", "isSidechain": True, "message": {
+                    "role": "assistant", "id": "sub_m1", "model": "claude-haiku-test",
+                    "content": [{"type": "text", "text": "trailing"}]}},
+                {"type": "assistant", "isSidechain": True, "message": {
+                    "role": "assistant", "id": "sub_nousage", "model": "claude-haiku-test",
+                    "content": [{"type": "text", "text": "no usage"}]}},
             ]))
 
             path = proj / "sess-c1.jsonl"
@@ -372,34 +423,105 @@ class CopilotCliUsageTests(unittest.TestCase):
         self.assertAlmostEqual(sub.ai_credits, 1.0, places=6)
         self.assertAlmostEqual(sub.cost_usd, 0.01, places=6)
 
-    def test_model_call_success_fallback_when_no_usage_records(self):
+    def test_model_call_success_snake_case_and_token_details_derivation(self):
         events = [
             {"type": "session.start", "id": "e0", "timestamp": "2026-07-01T12:00:00Z", "data": {
-                "sessionId": "cp-fb", "context": {"cwd": "/work/shop"}}},
+                "sessionId": "cp-snake", "context": {"cwd": "/work/shop"}}},
             {"type": "user.message", "id": "e1", "timestamp": "2026-07-01T12:00:01Z",
              "data": {"content": "hello"}},
-            {"type": "model.model_call_success", "id": "call-a", "timestamp": "2026-07-01T12:00:02Z",
+            # Real snake_case model.model_call_success shape with tokens only inside copilot_usage.token_details
+            {"type": "model.model_call_success", "id": "call-s1", "timestamp": "2026-07-01T12:00:02Z",
              "data": {
-                 "model": "gpt-fallback",
-                 "inputTokens": 300, "outputTokens": 75,
-                 "copilotUsage": {"totalNanoAiu": 1_000_000_000},
+                 "duration_ms": 840,
+                 "copilot_usage": {
+                     "total_nano_aiu": 1_500_000_000,
+                     "token_details": [
+                         {"token_type": "input", "token_count": 300, "batch_size": 1000,
+                          "cost_per_batch": 1_000_000_000, "model": "gpt-snake"},
+                         {"token_type": "cache_read", "token_count": 1200, "batch_size": 1000,
+                          "cost_per_batch": 100_000_000, "model": "gpt-snake"},
+                         {"token_type": "cache_write", "token_count": 150, "batch_size": 1000,
+                          "cost_per_batch": 1_250_000_000, "model": "gpt-snake"},
+                         {"token_type": "output", "token_count": 75, "batch_size": 1000,
+                          "cost_per_batch": 5_000_000_000, "model": "gpt-snake"},
+                         {"token_type": "reasoning", "token_count": 25, "batch_size": 1000,
+                          "cost_per_batch": 5_000_000_000, "model": "gpt-snake"},
+                     ],
+                 },
              }},
             # Duplicate event id ignored
-            {"type": "model.model_call_success", "id": "call-a", "timestamp": "2026-07-01T12:00:02Z",
-             "data": {"model": "gpt-fallback", "inputTokens": 300, "outputTokens": 75,
-                      "copilotUsage": {"totalNanoAiu": 1_000_000_000}}},
+            {"type": "model.model_call_success", "id": "call-s1", "timestamp": "2026-07-01T12:00:02Z",
+             "data": {"copilot_usage": {"total_nano_aiu": 1_500_000_000}}},
+            # Second call with snake_case token_details and NO total_nano_aiu (derived from batch rates)
+            {"type": "model.model_call_success", "id": "call-s2", "timestamp": "2026-07-01T12:00:03Z",
+             "data": {
+                 "copilot_usage": {
+                     "token_details": [
+                         {"token_type": "input", "token_count": 500, "batch_size": 1000,
+                          "cost_per_batch": 1_000_000_000, "model": "gpt-snake"},
+                     ],
+                 },
+             }},
             {"type": "assistant.message", "id": "e3", "data": {"content": "hi"}},
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "session-state" / "cp-fb" / "events.jsonl"
+            path = Path(tmp) / "session-state" / "cp-snake" / "events.jsonl"
             path.parent.mkdir(parents=True)
             path.write_text("\n".join(json.dumps(e) for e in events))
             session = parse_copilot_cli(path, {})
 
-        self.assertEqual((session.usage.calls, session.usage.input_tokens, session.usage.output_tokens),
-                         (1, 300, 75))
-        self.assertAlmostEqual(session.ai_credits, 1.0, places=6)
-        self.assertAlmostEqual(session.cost_usd, 0.01, places=6)
+        self.assertEqual(
+            (session.usage.calls, session.usage.input_tokens, session.usage.output_tokens,
+             session.usage.cache_read_tokens, session.usage.cache_write_tokens,
+             session.usage.reasoning_tokens),
+            (2, 800, 75, 1200, 150, 25),
+        )
+        self.assertEqual(session.usage.api_duration_ms, 840)
+        self.assertEqual([m.model for m in session.usage.by_model], ["gpt-snake"])
+        # 1.5 credits + 0.5 credits = 2.0 credits = $0.02
+        self.assertAlmostEqual(session.ai_credits, 2.0, places=6)
+        self.assertAlmostEqual(session.cost_usd, 0.02, places=6)
+
+    def test_copilot_parent_tool_call_id_and_multi_model_anonymous_subagents(self):
+        events = [
+            {"type": "session.start", "id": "e0", "timestamp": "2026-07-01T12:00:00Z",
+             "data": {"sessionId": "cp-sub2", "context": {"cwd": "/work/shop"}}},
+            {"type": "user.message", "id": "e1", "timestamp": "2026-07-01T12:00:01Z",
+             "data": {"content": "delegate"}},
+            {"type": "subagent.started", "id": "e2",
+             "data": {"toolCallId": "tc-42", "agentDisplayName": "SQL Checker",
+                      "agentType": "checker", "model": "m-check"}},
+            {"type": "session.usage_record", "id": "e3", "data": {
+                "parentToolCallId": "tc-42",
+                "usage": {"accounting": {"usageId": "u1"}, "model": "m-check",
+                          "initiator": "sub-agent", "inputTokens": 100, "outputTokens": 20,
+                          "copilotUsage": {"totalNanoAiu": 1_000_000_000}},
+            }},
+            # Anonymous sub-agents on two different models must remain separate buckets.
+            {"type": "session.usage_record", "id": "e4", "data": {
+                "usage": {"accounting": {"usageId": "u2"}, "model": "m-fast",
+                          "initiator": "sub-agent", "inputTokens": 50, "outputTokens": 10,
+                          "copilotUsage": {"totalNanoAiu": 500_000_000}},
+            }},
+            {"type": "session.usage_record", "id": "e5", "data": {
+                "usage": {"accounting": {"usageId": "u3"}, "model": "m-smart",
+                          "initiator": "sub-agent", "inputTokens": 80, "outputTokens": 30,
+                          "copilotUsage": {"totalNanoAiu": 2_000_000_000}},
+            }},
+            {"type": "assistant.message", "id": "e6", "data": {"content": "done"}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session-state" / "cp-sub2" / "events.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text("\n".join(json.dumps(e) for e in events))
+            session = parse_copilot_cli(path, {})
+
+        by_model = {s.model: s for s in session.usage.subagents}
+        self.assertEqual(set(by_model), {"m-check", "m-fast", "m-smart"})
+        self.assertEqual((by_model["m-check"].agent_name, by_model["m-check"].agent_type),
+                         ("SQL Checker", "checker"))
+        self.assertAlmostEqual(by_model["m-fast"].ai_credits, 0.5)
+        self.assertAlmostEqual(by_model["m-smart"].ai_credits, 2.0)
 
 
 class AgyAndCodexUsageTests(unittest.TestCase):
@@ -539,7 +661,7 @@ class LiveFileSafetyTests(unittest.TestCase):
             self.assertEqual(skipped, 1)
             self.assertEqual(len(pairs), 27)
 
-    def test_windows_shared_open_uses_full_share_flags(self):
+    def test_windows_shared_open_uses_binary_crt_and_cleans_up_on_error(self):
         fake_handle = 1234
         calls: list[tuple] = []
 
@@ -554,16 +676,45 @@ class LiveFileSafetyTests(unittest.TestCase):
             fake_msvcrt.open_osfhandle.return_value = 99
             with (
                 mock.patch.object(io_util.os, "name", "nt"),
+                mock.patch.object(io_util.os, "O_BINARY", 0x8000, create=True),
                 mock.patch.object(io_util, "_win32_open_shared", side_effect=fake_win32_open),
                 mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}),
                 mock.patch.object(io_util.os, "fdopen", return_value=io.StringIO('{"ok": true}\n')) as fdopen_mock,
             ):
-                with io_util.open_shared_read(sample) as fh:
+                # Even binary=False must pass O_RDONLY | O_BINARY to avoid CRT 0x1A truncation.
+                with io_util.open_shared_read(sample, binary=False) as fh:
                     self.assertEqual(json.loads(fh.readline()), {"ok": True})
             self.assertEqual(calls, [("win32", sample)])
-            fake_msvcrt.open_osfhandle.assert_called_once()
+            fake_msvcrt.open_osfhandle.assert_called_once_with(fake_handle, io_util.os.O_RDONLY | 0x8000)
             fdopen_mock.assert_called_once()
             self.assertEqual(io_util._FILE_SHARE_ALL, 0x07)
+
+            # If open_osfhandle fails, the Win32 handle must be closed via _win32_close_handle.
+            fake_msvcrt.open_osfhandle.reset_mock()
+            fake_msvcrt.open_osfhandle.side_effect = OSError("bad handle")
+            with (
+                mock.patch.object(io_util.os, "name", "nt"),
+                mock.patch.object(io_util, "_win32_open_shared", return_value=fake_handle),
+                mock.patch.object(io_util, "_win32_close_handle") as close_handle_mock,
+                mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}),
+            ):
+                with self.assertRaises(OSError):
+                    io_util.open_shared_read(sample)
+            close_handle_mock.assert_called_once_with(fake_handle)
+
+            # If os.fdopen fails after open_osfhandle transfers ownership, os.close(fd) must run.
+            fake_msvcrt.open_osfhandle.side_effect = None
+            fake_msvcrt.open_osfhandle.return_value = 77
+            with (
+                mock.patch.object(io_util.os, "name", "nt"),
+                mock.patch.object(io_util, "_win32_open_shared", return_value=fake_handle),
+                mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}),
+                mock.patch.object(io_util.os, "fdopen", side_effect=OSError("fdopen fail")),
+                mock.patch.object(io_util.os, "close") as close_fd_mock,
+            ):
+                with self.assertRaises(OSError):
+                    io_util.open_shared_read(sample)
+            close_fd_mock.assert_called_once_with(77)
 
 
 class ParquetUsageColumnsTests(unittest.TestCase):
@@ -605,6 +756,33 @@ class ParquetUsageColumnsTests(unittest.TestCase):
         parsed_usage = json.loads(srow["usage_json"])
         self.assertEqual(len(parsed_usage["subagents"]), 1)
         self.assertAlmostEqual(turns_df.to_dicts()[0]["cost_usd"], 0.02)
+
+    def test_vscode_copilot_subagent_count_preserved_with_usage_summary(self):
+        """VS Code Copilot has UsageSummary (tokens) with empty usage.subagents;
+        n_subagents must still count subagent tool calls from turns."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "vc1.jsonl"
+            req = {
+                "requestId": "r1", "timestamp": 1_775_000_000_000, "modelId": "copilot/auto",
+                "message": {"text": "delegate"},
+                "response": [{
+                    "kind": "toolInvocationSerialized", "toolId": "runSubagent", "toolCallId": "c1",
+                    "toolSpecificData": {
+                        "kind": "subagent", "description": "check", "prompt": "p",
+                        "modelName": "m", "result": "ok",
+                    },
+                }],
+                "result": {"metadata": {"resolvedModel": "m-1", "promptTokens": 500, "outputTokens": 50,
+                                        "toolCallRounds": [{"id": "c1", "toolCalls": []}]}},
+            }
+            path.write_text("\n".join(json.dumps(x) for x in [
+                {"kind": 0, "v": {"sessionId": "vc1", "creationDate": 1_775_000_000_000, "requests": []}},
+                {"kind": 2, "k": ["requests"], "v": [req]},
+            ]))
+            session = parse_session(path)
+            rows = TableRows()
+            rows.add_session(session)
+            self.assertEqual(rows.sessions[0]["n_subagents"], 1)
 
 
 class UsageAnalysisArchiveAndCliTests(unittest.TestCase):
@@ -715,6 +893,11 @@ class UsageAnalysisArchiveAndCliTests(unittest.TestCase):
             )
             self.assertEqual([g["session_id"] for g in ws_filtered["groups"]], ["cx-1"])
 
+            # Explicit roots without `providers` must scope to roots.keys() only (no default store scan).
+            scoped = analyze_usage(roots={"claude": roots["claude"]}, group_by="provider")
+            self.assertEqual(scoped["providers"], ["claude"])
+            self.assertEqual(scoped["totals"]["sessions"], 1)
+
             with self.assertRaises(ValueError):
                 analyze_usage(roots=roots, group_by="bogus")
             with self.assertRaises(ValueError):
@@ -762,12 +945,27 @@ class UsageAnalysisArchiveAndCliTests(unittest.TestCase):
                 )
                 self.assertAlmostEqual(res_legacy["totals"]["cost_usd"], 1.30, places=4)
 
-                # Subsequent build_index migrates the sessions table in place cleanly.
-                archive_index.build_index(arch)
+                # Subsequent incremental build_index (rebuild=False) migrates the schema
+                # AND re-indexes rows whose usage_json IS NULL even though file sigs match.
+                rep = archive_index.build_index(arch, rebuild=False)
+                self.assertEqual(rep["indexed"], 3)
                 db = sqlite3.connect(idx_path)
                 cols = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
+                null_count = db.execute("SELECT COUNT(*) FROM sessions WHERE usage_json IS NULL").fetchone()[0]
                 db.close()
                 self.assertTrue({"cost_usd", "ai_credits", "usage_json"}.issubset(cols))
+                self.assertEqual(null_count, 0)
+
+                # A corrupt SQLite load_session failure during legacy fallback must not crash analyze_usage.
+                db = sqlite3.connect(idx_path)
+                db.execute("UPDATE sessions SET usage_json = NULL")
+                db.commit()
+                db.close()
+                with mock.patch("chat_exporter.usage.load_session", side_effect=sqlite3.DatabaseError("corrupt")):
+                    res_corrupt = analyze_usage(
+                        providers=["claude"], archive=arch, include_live=False, sync=False,
+                    )
+                self.assertEqual(res_corrupt["totals"]["sessions"], 0)
 
                 # Also verify MCP wrapper forwards cleanly.
                 with mock.patch.object(mcp_server, "analyze_usage", return_value=res) as wrapped:

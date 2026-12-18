@@ -217,6 +217,8 @@ def _claude_subagent_usage(
                 continue
             message = _dict(item.get("message"))
             usage = _dict(message.get("usage"))
+            if not usage:
+                continue
             model_name = str(message.get("model") or "")
             entry = {
                 "model": model_name,
@@ -1251,9 +1253,12 @@ def _opencode_v2_sessions(
             msg_type = message_row["type"]
             if msg_type not in ("user", "assistant"):
                 continue
+            raw_data = message_row["data"]
+            if not isinstance(raw_data, str):
+                continue
             try:
-                message = json.loads(message_row["data"])
-            except ValueError:
+                message = json.loads(raw_data)
+            except (ValueError, TypeError):
                 continue
             if not isinstance(message, dict):
                 continue
@@ -1267,9 +1272,12 @@ def _opencode_v2_sessions(
                     (message_row["id"],),
                 ).fetchall()
                 for part_row in part_rows:
+                    raw_part = part_row["data"]
+                    if not isinstance(raw_part, str):
+                        continue
                     try:
-                        parsed_part = json.loads(part_row["data"])
-                    except ValueError:
+                        parsed_part = json.loads(raw_part)
+                    except (ValueError, TypeError):
                         continue
                     if isinstance(parsed_part, dict):
                         if part_row["call_id"] and not parsed_part.get("callID"):
@@ -1346,7 +1354,15 @@ def discover_opencode(root: Path | None = None) -> Iterable[DiscoveredSession]:
                         "SELECT * FROM message WHERE session_id=? ORDER BY time_created, id", (sid,)
                     ).fetchall()
                     for message_row in messages:
-                        message = json.loads(message_row["data"])
+                        raw_data = message_row["data"]
+                        if not isinstance(raw_data, str):
+                            continue
+                        try:
+                            message = json.loads(raw_data)
+                        except (ValueError, TypeError):
+                            continue
+                        if not isinstance(message, dict):
+                            continue
                         # The row's own timestamps are the fallback; the blob
                         # carries `time.completed`, which a blanket overwrite
                         # would drop along with per-turn duration.
@@ -1356,7 +1372,17 @@ def discover_opencode(root: Path | None = None) -> Iterable[DiscoveredSession]:
                         part_rows = db.execute(
                             "SELECT data FROM part WHERE message_id=? ORDER BY id", (message_row["id"],)
                         ).fetchall()
-                        parts = [json.loads(part_row["data"]) for part_row in part_rows]
+                        parts = []
+                        for part_row in part_rows:
+                            raw_part = part_row["data"]
+                            if not isinstance(raw_part, str):
+                                continue
+                            try:
+                                parsed_part = json.loads(raw_part)
+                            except (ValueError, TypeError):
+                                continue
+                            if isinstance(parsed_part, dict):
+                                parts.append(parsed_part)
                         current = requests[-1] if requests else None
                         result = _opencode_message(message, parts, current, by_model)
                         if result is not current and result:
@@ -1493,31 +1519,87 @@ def _copilot_cli_apply_failure(tool: ToolCall, data: dict[str, Any]) -> None:
     tool.context_limit = _whole(metrics.get("context_token_limit"))
 
 
+_TOKEN_DETAIL_BUCKETS = {
+    "input": "input",
+    "prompt": "input",
+    "cache_read": "cache_read",
+    "cached_input": "cache_read",
+    "cache_read_input": "cache_read",
+    "cache_write": "cache_write",
+    "cache_creation": "cache_write",
+    "cache_creation_input": "cache_write",
+    "output": "output",
+    "completion": "output",
+    "reasoning": "reasoning",
+    "thinking": "reasoning",
+}
+
+
+def _copilot_token_details(usage_dict: dict[str, Any]) -> list[dict[str, Any]]:
+    cu = _dict(usage_dict.get("copilotUsage")) or _dict(usage_dict.get("copilot_usage"))
+    for source in (cu, usage_dict):
+        for key in ("tokenDetails", "token_details"):
+            details = source.get(key)
+            if isinstance(details, list) and details:
+                return [item for item in details if isinstance(item, dict)]
+    return []
+
+
 def _copilot_nano_aiu(usage_dict: dict[str, Any]) -> float | None:
-    """Nano AIU from `copilotUsage.totalNanoAiu`, falling back to `tokenDetails`."""
-    cu = _dict(usage_dict.get("copilotUsage"))
-    nano = _float(cu.get("totalNanoAiu"))
-    if nano is None:
-        nano = _float(usage_dict.get("totalNanoAiu"))
-    if nano is not None:
-        return nano
-    details = cu.get("tokenDetails")
-    if not isinstance(details, list):
-        details = usage_dict.get("tokenDetails")
-    if not isinstance(details, list) or not details:
+    """Nano AIU from `copilotUsage.totalNanoAiu` / `copilot_usage.total_nano_aiu`,
+    falling back to `tokenDetails` / `token_details`."""
+    cu = _dict(usage_dict.get("copilotUsage")) or _dict(usage_dict.get("copilot_usage"))
+    for source in (cu, usage_dict):
+        for key in ("totalNanoAiu", "total_nano_aiu"):
+            nano = _float(source.get(key))
+            if nano is not None:
+                return nano
+    details = _copilot_token_details(usage_dict)
+    if not details:
         return None
     total = 0.0
     found = False
     for item in details:
-        if not isinstance(item, dict):
-            continue
         batch = _float(item.get("batchSize"))
+        if batch is None:
+            batch = _float(item.get("batch_size"))
         cost_per_batch = _float(item.get("costPerBatch"))
+        if cost_per_batch is None:
+            cost_per_batch = _float(item.get("cost_per_batch"))
         count = _float(item.get("tokenCount"))
+        if count is None:
+            count = _float(item.get("token_count"))
         if batch and batch > 0 and cost_per_batch is not None and count is not None:
             total += (count / batch) * cost_per_batch
             found = True
     return total if found else None
+
+
+def _copilot_detail_tokens(details: list[dict[str, Any]]) -> tuple[dict[str, int], str]:
+    """Derive per-bucket token counts and fallback model from tokenDetails rows."""
+    buckets: dict[str, int] = {}
+    fallback_model = ""
+    for item in details:
+        if not fallback_model and isinstance(item.get("model"), str) and item["model"]:
+            fallback_model = item["model"]
+        raw_type = str(item.get("tokenType") or item.get("token_type") or "").strip().lower()
+        bucket = _TOKEN_DETAIL_BUCKETS.get(raw_type)
+        if not bucket:
+            continue
+        count = _whole(item.get("tokenCount"))
+        if count is None:
+            count = _whole(item.get("token_count"))
+        if count is not None:
+            buckets[bucket] = buckets.get(bucket, 0) + count
+    return buckets, fallback_model
+
+
+def _first_whole(source: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = _whole(source.get(key))
+        if val is not None:
+            return val
+    return None
 
 
 def _copilot_cli_build_usage(
@@ -1531,7 +1613,7 @@ def _copilot_cli_build_usage(
     if records:
         seen_ids: set[str] = set()
         by_model: dict[str, ModelUsage] = {}
-        subagents: dict[str, SubagentUsage] = {}
+        subagents: dict[tuple[str, str], SubagentUsage] = {}
         calls = in_tok = out_tok = cr_tok = cw_tok = reas_tok = 0
         total_credits: float | None = None
         total_cost: float | None = None
@@ -1541,29 +1623,65 @@ def _copilot_cli_build_usage(
         for event, data, req, t_idx in records:
             u = _dict(data.get("usage")) or data
             accounting = _dict(u.get("accounting")) or _dict(data.get("accounting"))
-            dedup_id = str(accounting.get("usageId") or event.get("id") or "")
+            dedup_id = str(
+                accounting.get("usageId") or accounting.get("usage_id") or event.get("id") or ""
+            )
             if dedup_id:
                 if dedup_id in seen_ids:
                     continue
                 seen_ids.add(dedup_id)
 
-            i_val = _whole(u.get("inputTokens"))
-            o_val = _whole(u.get("outputTokens"))
-            cr_val = _whole(u.get("cacheReadTokens"))
-            cw_val = _whole(u.get("cacheWriteTokens"))
-            rs_val = _whole(u.get("reasoningTokens"))
+            details = _copilot_token_details(u)
+            detail_tokens, detail_model = _copilot_detail_tokens(details)
+            i_val = _first_whole(u, "inputTokens", "input_tokens")
+            if i_val is None and "input" in detail_tokens:
+                i_val = detail_tokens["input"]
+            o_val = _first_whole(u, "outputTokens", "output_tokens")
+            if o_val is None and "output" in detail_tokens:
+                o_val = detail_tokens["output"]
+            cr_val = _first_whole(u, "cacheReadTokens", "cache_read_tokens")
+            if cr_val is None and "cache_read" in detail_tokens:
+                cr_val = detail_tokens["cache_read"]
+            cw_val = _first_whole(u, "cacheWriteTokens", "cache_write_tokens")
+            if cw_val is None and "cache_write" in detail_tokens:
+                cw_val = detail_tokens["cache_write"]
+            rs_val = _first_whole(u, "reasoningTokens", "reasoning_tokens")
+            if rs_val is None and "reasoning" in detail_tokens:
+                rs_val = detail_tokens["reasoning"]
+
             nano = _copilot_nano_aiu(u)
             credits = (nano / NANO_AIU_PER_CREDIT) if nano is not None else None
             cost_usd = (credits * USD_PER_AI_CREDIT) if credits is not None else None
-            dur = _duration(u.get("duration"))
+            dur = _duration(u.get("duration") if u.get("duration") is not None else u.get("duration_ms"))
             if dur is None:
-                dur = _duration(data.get("duration"))
+                dur = _duration(
+                    data.get("duration") if data.get("duration") is not None else data.get("duration_ms")
+                )
 
             rec_model = str(
-                u.get("model") or u.get("responseModel") or data.get("model") or default_model or ""
+                u.get("model")
+                or u.get("responseModel")
+                or u.get("response_model")
+                or data.get("model")
+                or detail_model
+                or default_model
+                or ""
             )
             initiator = str(u.get("initiator") or data.get("initiator") or "")
-            agent_id = str(event.get("agentId") or data.get("agentId") or u.get("agentId") or "")
+            agent_id = str(
+                event.get("agentId")
+                or event.get("agent_id")
+                or data.get("agentId")
+                or data.get("agent_id")
+                or u.get("agentId")
+                or u.get("agent_id")
+                or event.get("parentToolCallId")
+                or data.get("parentToolCallId")
+                or data.get("parent_tool_call_id")
+                or u.get("parentToolCallId")
+                or u.get("parent_tool_call_id")
+                or ""
+            )
             is_subagent = bool(agent_id) or initiator == "sub-agent"
 
             calls += 1
@@ -1589,18 +1707,23 @@ def _copilot_cli_build_usage(
             mentry.cost_usd = _add_opt_float(mentry.cost_usd, cost_usd)
 
             if is_subagent:
-                skey = agent_id or "sub-agent"
-                meta = subagent_meta.get(agent_id, {})
+                meta = subagent_meta.get(agent_id, {}) if agent_id else {}
+                if agent_id:
+                    skey = ("id", agent_id)
+                    display_id = agent_id
+                else:
+                    skey = ("anon", rec_model or "unknown")
+                    display_id = f"sub-agent:{rec_model}" if rec_model else "sub-agent"
                 sentry = subagents.get(skey)
                 if sentry is None:
                     name = (
                         meta.get("agentDisplayName")
                         or meta.get("agentName")
                         or meta.get("agentType")
-                        or skey
+                        or (agent_id or "sub-agent")
                     )
                     sentry = SubagentUsage(
-                        agent_id=skey,
+                        agent_id=display_id,
                         agent_name=name,
                         agent_type=meta.get("agentType") or "",
                         description=meta.get("agentDescription") or "",
@@ -1743,25 +1866,27 @@ def parse_copilot_cli(
             # `auto` names a router; this is what it picked.
             resolved = str(data.get("chosenModel") or "")
         elif kind == "subagent.started":
-            agent_id = str(event.get("agentId") or data.get("agentId") or data.get("toolCallId") or "")
-            if agent_id:
-                subagent_meta[agent_id] = {
-                    "agentName": str(data.get("agentName") or ""),
-                    "agentDisplayName": str(data.get("agentDisplayName") or ""),
-                    "agentType": str(data.get("agentType") or ""),
-                    "agentDescription": str(data.get("agentDescription") or ""),
-                    "model": str(data.get("model") or ""),
-                }
+            meta_entry = {
+                "agentName": str(data.get("agentName") or ""),
+                "agentDisplayName": str(data.get("agentDisplayName") or ""),
+                "agentType": str(data.get("agentType") or ""),
+                "agentDescription": str(data.get("agentDescription") or ""),
+                "model": str(data.get("model") or ""),
+            }
+            for key in (event.get("agentId"), data.get("agentId"), data.get("toolCallId")):
+                if isinstance(key, str) and key:
+                    subagent_meta[key] = meta_entry
         elif kind == "subagent.completed":
-            agent_id = str(event.get("agentId") or data.get("agentId") or data.get("toolCallId") or "")
-            if agent_id and agent_id not in subagent_meta:
-                subagent_meta[agent_id] = {
-                    "agentName": str(data.get("agentName") or ""),
-                    "agentDisplayName": str(data.get("agentDisplayName") or ""),
-                    "agentType": "",
-                    "agentDescription": "",
-                    "model": str(data.get("model") or ""),
-                }
+            meta_entry = {
+                "agentName": str(data.get("agentName") or ""),
+                "agentDisplayName": str(data.get("agentDisplayName") or ""),
+                "agentType": "",
+                "agentDescription": "",
+                "model": str(data.get("model") or ""),
+            }
+            for key in (event.get("agentId"), data.get("agentId"), data.get("toolCallId")):
+                if isinstance(key, str) and key and key not in subagent_meta:
+                    subagent_meta[key] = meta_entry
         elif kind == "session.usage_record":
             usage_records.append((event, data, current, turn_index))
         elif kind == "model.model_call_success":

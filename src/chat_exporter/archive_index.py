@@ -272,6 +272,10 @@ def _index_source(
     source = src_dir.name
     known = {r[0]: r[1] for r in db.execute(
         "SELECT relpath, sig FROM files WHERE host = ? AND source = ?", (host, source))}
+    stale_usage = {r[0] for r in db.execute(
+        "SELECT DISTINCT relpath FROM sessions WHERE host = ? AND source = ? AND usage_json IS NULL",
+        (host, source),
+    )}
     seen: set[str] = set()
     store = resolve_root(source, src_dir)
     parser = StoreParser(source, store)
@@ -288,7 +292,7 @@ def _index_source(
     if source in BULK_PROVIDERS:
         seen.add("*")
         sig = _bulk_signature(src_dir)
-        if known.get("*") == sig:
+        if known.get("*") == sig and not stale_usage:
             report["unchanged"] += 1
         else:
             try:
@@ -318,7 +322,7 @@ def _index_source(
             except Exception as exc:
                 report["errors"].append(f"{host}/{source}/{relpath}: {exc}")
                 continue
-            if known.get(relpath) == sig:
+            if known.get(relpath) == sig and relpath not in stale_usage:
                 report["unchanged"] += 1
             else:
                 pending.append((newest, relpath, sig, path))
