@@ -336,7 +336,7 @@ def _prepare_archive(
 ) -> tuple[ArchiveStatus, SyncResult | None, bool]:
     """Bring the archive up to date (unless `sync` is off) and report on it: its
     status, what the sync did, and whether it can be trusted to hold every live
-    session. A sync that fails or is cut short leaves it incomplete, and readers
+    session, apart from those `_fresh_sessions` reads. A sync that fails or is cut short leaves it incomplete, and readers
     then scan the live stores as well."""
     disabled = not include_archive
     result = None
@@ -346,9 +346,10 @@ def _prepare_archive(
     if not status.ok:
         return status, result, False
     if result is not None:
-        return status, result, result.complete
+        return status, result, result.complete or result.covered
     # Not syncing: read the archive as it is, trusting it unless its last sync said it was unfinished.
-    return status, None, bool(read_sync_state(status.root, default_host()).get("complete", True))
+    state = read_sync_state(status.root, default_host())
+    return status, None, bool(state.get("complete", True) or state.get("covered"))
 
 
 def _live_providers(selected: Iterable[str], status: ArchiveStatus, complete: bool,
@@ -367,7 +368,32 @@ def _live_providers(selected: Iterable[str], status: ArchiveStatus, complete: bo
 _MTIME_SLACK_SECONDS = 2.0
 
 
-def _changed_since_sync(root: Path, local: str, providers: Iterable[str]) -> list[DiscoveredSession]:
+def _parse_live(parser: StoreParser, path: Path) -> list[DiscoveredSession]:
+    try:
+        session = parser.parse(path)
+    except Exception as exc:  # unreadable or half-written: the archived copy will do
+        return [DiscoveredSession(parser.provider, "Unknown", path, None, str(exc))]
+    return [DiscoveredSession(parser.provider, session.workspace, path, session)] if session is not None else []
+
+
+def _not_archived(names: Iterable[str], providers: Iterable[str]) -> list[DiscoveredSession]:
+    """The live sessions the last sync could not take in ("<provider>/<path>"), parsed."""
+    wanted: dict[str, list[str]] = {}
+    for name in names:
+        provider, _, relpath = name.partition("/")
+        wanted.setdefault(provider, []).append(relpath)
+    found: list[DiscoveredSession] = []
+    for provider in wanted.keys() & set(providers):
+        for store in _archive_module.live_roots(provider):
+            parser = StoreParser(provider, store)
+            for relpath in wanted[provider]:
+                if (store / relpath).is_file():
+                    found += _parse_live(parser, store / relpath)
+    return found
+
+
+def _changed_since_sync(root: Path, local: str, providers: Iterable[str],
+                        skip: Collection[str] = ()) -> list[DiscoveredSession]:
     """Live sessions of this machine that are new or have changed since the last sync,
     parsed. Files are chosen by modification time, then compared with their archived
     copy the way `_fresher_live_copy` does, so an idle store costs only a directory walk."""
@@ -385,31 +411,40 @@ def _changed_since_sync(root: Path, local: str, providers: Iterable[str]) -> lis
                 continue
             for unit in units:
                 path, relpath = unit.primary
+                if f"{provider}/{relpath}" in skip:
+                    continue
                 try:
                     current = path.stat()
                     if current.st_mtime < last_sync - _MTIME_SLACK_SECONDS:
                         continue
                     if _same_file(current, root / "raw" / local / provider / relpath):
                         continue
-                    session = parser.parse(path)
-                except Exception as exc:  # unreadable or half-written: the archived copy will do
+                except OSError as exc:
                     found.append(DiscoveredSession(provider, "Unknown", path, None, str(exc)))
                     continue
-                if session is not None:
-                    found.append(DiscoveredSession(provider, session.workspace, path, session))
+                found += _parse_live(parser, path)
     return found
 
 
 def _fresh_sessions(status: ArchiveStatus, synced: SyncResult | None, local: str, host: str | None,
                     selected: Iterable[str], live_set: set[str],
-                    include_live: bool | None) -> list[DiscoveredSession]:
-    """What this machine wrote since a sync that was skipped as recent, so that a chat
-    from the last minute counts too. Stores that are scanned live anyway are left out."""
-    if (not status.ok or synced is None or synced.status not in ("cooldown", "busy")
-            or include_live is False or host not in (None, local)):
-        return []
-    return _changed_since_sync(status.root, local, [
-        p for p in INGEST_PROVIDERS if p in selected and p not in live_set])
+                    include_live: bool | None) -> tuple[list[DiscoveredSession], list[DiscoveredSession]]:
+    """Live sessions to read besides the archive: those it could not take in, and what
+    this machine wrote since a sync that was skipped as recent, so that a chat from the
+    last minute counts too. Two lists, because the second replace their archived copies
+    while the first may lack text only the archive still has. Stores that are scanned
+    live anyway are left out."""
+    if not status.ok or include_live is False or host not in (None, local):
+        return [], []
+    providers = [p for p in INGEST_PROVIDERS if p in selected and p not in live_set]
+    if synced is not None:
+        names = synced.live_only
+    else:
+        names = [str(name) for name in read_sync_state(status.root, local).get("live_only") or ()]
+    changed: list[DiscoveredSession] = []
+    if synced is not None and synced.status in ("cooldown", "busy"):
+        changed = _changed_since_sync(status.root, local, providers, set(names))
+    return _not_archived(names, providers), changed
 
 
 def _same_file(live: os.stat_result, archived: Path) -> bool:
@@ -463,7 +498,7 @@ def search_history(
         raise ValueError("sort_by must be 'relevance' or 'recent'")
     status, synced, complete = _prepare_archive(archive, include_archive, sync)
     live_set = _live_providers(selected, status, complete, include_live) if (host is None or host == local) else set()
-    fresh = _fresh_sessions(status, synced, local, host, selected, live_set, include_live)
+    unheld, fresh = _fresh_sessions(status, synced, local, host, selected, live_set, include_live)
     fresh_keys = {(local, item.provider, item.session.session_id or item.path.stem)
                   for item in fresh if item.session is not None}
     scanned: set[tuple[str, str, str]] = set()  # read live, so not counted as searched again
@@ -475,9 +510,9 @@ def search_history(
                 scanned.add((local, item.provider, item.session.session_id or item.path.stem))
             yield item
 
-    if live_set or fresh:
+    if live_set or fresh or unheld:
         response = search_discovered(
-            noted(chain(fresh, iter_discover(live_set) if live_set else ())), query, workspace=workspace, limit=limit,
+            noted(chain(unheld, fresh, iter_discover(live_set) if live_set else ())), query, workspace=workspace, limit=limit,
             include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
             since_ms=since_ms, until_ms=until_ms, include_subagents=include_subagents, actions=actions,
             folder=folder,

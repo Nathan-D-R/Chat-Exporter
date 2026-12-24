@@ -74,6 +74,10 @@ class SyncResult:
     unchanged: int = 0         # session files already current
     remaining: int = 0         # sessions not yet copied or indexed when the budget ran out
     unarchived: int = 0        # files that could not be copied (unreadable, or rewritten rather than appended to)
+    # Complete apart from the sessions in `live_only` ("<provider>/<path in its store>"),
+    # which the archive could not take in and readers read from the live store instead.
+    covered: bool = False
+    live_only: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     seconds: float = 0.0
 
@@ -112,9 +116,18 @@ def _skip(root: Path, state: dict, now: float, cooldown: float, host: str) -> bo
     return own(state.get("manifests") or {}) == own(manifest_signatures(root))
 
 
+def _coverage(state: dict) -> dict:
+    """What a saved state says of `covered` and `live_only`; one from before these were
+    recorded, or of a run that failed or was cut off, goes by `complete` alone."""
+    if state.get("status") != "synced":
+        return {}
+    return {"covered": bool(state.get("covered", state.get("complete"))),
+            "live_only": [str(name) for name in state.get("live_only") or ()]}
+
+
 def _skipped(state: dict) -> SyncResult:
     failed = state.get("status") == "error"
-    return SyncResult("cooldown", complete=bool(state.get("complete")) and not failed,
+    return SyncResult("cooldown", complete=bool(state.get("complete")) and not failed, **_coverage(state),
                       message=str(state.get("message", "")) if failed else "")
 
 
@@ -182,7 +195,7 @@ def sync_archive(
                 result = _sync_locked(root, host, roots or {}, chosen, state, budget, started, stamp, progress)
         except ArchiveBusy:
             state = read_sync_state(root, host)
-            return SyncResult("busy", complete=bool(state.get("complete")),
+            return SyncResult("busy", complete=bool(state.get("complete")), **_coverage(state),
                               message="Another process is updating the archive; reading it as it stands.")
     except Exception as exc:  # whatever went wrong, readers must still get an answer
         message = f"The archive could not be updated: {exc}"
@@ -208,10 +221,11 @@ def _sync_locked(
     deadline = started + budget if budget else None
     # Set before any work, cleared only by a run that finishes: a crash between
     # copying and indexing leaves it set, and the next run indexes everything.
-    write_sync_state(root, host, {**state, "status": "running", "complete": False, "index_pending": True})
+    write_sync_state(root, host, {**state, "status": "running", "complete": False, "covered": False,
+                                  "index_pending": True})
 
     result = SyncResult("synced")
-    copied = False
+    copied = unlisted = False
     for provider in chosen:
         store_roots = [roots[provider]] if provider in roots else _archive.live_roots(provider)
         say(f"copying {provider}")
@@ -220,6 +234,7 @@ def _sync_locked(
         except OSError as exc:
             result.problems.append(f"{provider}: {exc}")
             result.unarchived += 1
+            unlisted = True
             continue
         stop = (lambda: time.monotonic() > copy_deadline) if copy_deadline else None
         done = ingest_units(root, host, provider, units, stop=stop)
@@ -237,6 +252,7 @@ def _sync_locked(
                     result.problems.append(f"{provider}/{item.rel}: {item.status} {item.detail}".strip())
                     if item is unit.files[0]:  # an old companion file does not affect what is searchable
                         result.unarchived += 1
+                        result.live_only.append(f"{provider}/{item.rel}")
     if copied:
         nudge_older_version(root, host)
 
@@ -263,9 +279,11 @@ def _sync_locked(
         blocked = 0
 
     unfinished = bool(result.remaining) or index_stopped
-    # Files the archive cannot hold leave it incomplete too, so the live stores are scanned
-    # as well; unlike an unfinished build that is not retried before the cooldown is over.
+    # Files the archive cannot hold leave it incomplete too, but readers need only those
+    # from the live stores; unlike an unfinished build that is not retried before the
+    # cooldown is over.
     result.complete = not (unfinished or result.unarchived or blocked)
+    result.covered = not (unfinished or blocked or unlisted)
     result.status = "partial" if unfinished else "synced"
     if unfinished:
         result.message = ("The archive is still being built; results also scan the live stores until "
@@ -275,11 +293,12 @@ def _sync_locked(
                           "missing; the live stores are scanned too. `chat-exporter archive sync` lists them.")
     elif result.unarchived:
         result.message = (f"{result.unarchived} session file(s) could not be archived (unreadable, or "
-                          "rewritten instead of appended to), so the live stores are scanned too. "
+                          "rewritten instead of appended to), so what the live stores hold is read instead. "
                           "`chat-exporter archive sync` lists them.")
     write_sync_state(root, host, {
         "format": 1, "host": host, "status": result.status, "complete": result.complete,
         "index_pending": unfinished, "last_sync": stamp, "message": result.message,
+        "covered": result.covered, "live_only": result.live_only,
         "manifests": known if unfinished else manifests,
         "copied": result.copied, "indexed": result.indexed, "problems": len(result.problems),
     })

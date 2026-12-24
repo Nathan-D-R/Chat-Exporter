@@ -290,12 +290,49 @@ class IncrementalSyncTests(SyncWorkspace):
             again = archive_sync.sync_archive(cooldown=WINDOW)
             work.assert_not_called()
         self.assertEqual((again.status, again.complete), ("cooldown", False))
-        # readers scan the live stores too, so the session is not lost
-        live = [_live_item("s1", "Live one", "quartz")]
-        with mock.patch.object(search, "iter_discover", return_value=live) as discover:
-            found = search.search_history("quartz", sync=False)
-        discover.assert_called_once()
-        self.assertEqual(self.ids(found), {"s1"})
+        # Readers take that one session from the live store and scan nothing else.
+        for sync in (False, True):
+            with mock.patch.object(search, "iter_discover", return_value=[]) as discover:
+                found = search.search_history("quartz", sync=sync)
+            discover.assert_called_once_with(set(archive.BULK_PROVIDERS))
+            self.assertEqual([h["origin"] for h in found["results"]], ["live"])
+
+    def test_a_state_saved_before_live_only_was_recorded_still_scans_everything(self):
+        make_claude(self.claude, "proj-a", "s1", "quartz question", "answer")
+        self.sync()
+        state = archive.read_sync_state(self.default_root, "desk")
+        for key in ("covered", "live_only"):
+            del state[key]
+        archive.write_sync_state(self.default_root, "desk", {**state, "complete": False, "last_sync": time.time()})
+        with mock.patch.object(search, "iter_discover", return_value=[]) as discover:
+            search.search_history("quartz")
+        discover.assert_called_once_with(set(search.PROVIDERS))
+
+    def test_a_sync_killed_before_indexing_is_not_trusted(self):
+        make_claude(self.claude, "proj-a", "s1", "quartz question", "answer")
+        self.sync()
+        make_claude(self.claude, "proj-a", "s2", "basalt question", "answer", days=0)
+        with mock.patch.object(archive_sync, "build_index", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.sync()
+        with mock.patch.object(search, "iter_discover", return_value=[]) as discover:
+            search.search_history("basalt", sync=False)
+        discover.assert_called_once_with(set(search.PROVIDERS))
+
+    def test_an_idle_sync_looks_at_each_live_file_once_and_writes_no_manifest(self):
+        for n in range(20):
+            make_claude(self.claude, "proj-a", f"s{n}", "quartz question", "answer")
+        self.sync()
+        manifest = archive.manifest_path(self.default_root, "desk", "claude")
+        before = manifest.stat().st_mtime_ns
+        with mock.patch.object(archive, "_ingest_file") as closer, \
+                mock.patch.object(archive_sync, "build_index") as index:
+            result = self.sync()
+        closer.assert_not_called()
+        index.assert_not_called()
+        self.assertEqual((result.complete, result.unchanged, manifest.stat().st_mtime_ns), (True, 20, before))
+        (self.default_root / "raw" / "desk" / "claude" / "proj-a" / "s3.jsonl").unlink()  # a lost copy is made again
+        self.assertEqual(self.sync().copied, 1)
 
     def test_a_session_rewritten_instead_of_appended_to_is_reported_and_read_live(self):
         path = make_claude(self.claude, "proj-a", "s1", "quartz original", "answer")

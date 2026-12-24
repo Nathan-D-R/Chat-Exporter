@@ -118,7 +118,7 @@ class ActionSearchTests(SyncWorkspace):
         path.write_text(path.read_text().replace("quartz", "basalt"))  # rewritten, so the archive keeps its copy
         archive_sync.sync_archive(force=True)
         live = list(search.iter_discover({"claude"}, roots={"claude": self.claude}))
-        with mock.patch.object(search, "iter_discover", return_value=live):
+        with mock.patch.object(search, "iter_discover", side_effect=lambda wanted: [i for i in live if i.provider in wanted]):
             found = [search.search_history(word) for word in ("quartz", "basalt", "here")]
         self.assertEqual([[h["origin"] for h in f["results"]] for f in found], [["archive"], ["live"], ["live"]])
         self.assertEqual([f["searched_sessions"] for f in found], [3, 3, 3])

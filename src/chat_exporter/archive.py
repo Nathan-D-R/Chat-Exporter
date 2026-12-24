@@ -26,11 +26,12 @@ import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 from .discovery import _vscode_config_roots, find_workspace_storage_dirs, get_workspace_folder, get_workspace_name, list_chat_session_files
-from .io_util import open_shared_read
+from .io_util import list_tree, open_shared_read
 from .parser import ChatSession, parse_session
 from .providers import (
     PROVIDERS,
@@ -428,15 +429,20 @@ class Unit:
     def primary(self) -> tuple[Path, str]:
         return self.files[0]
 
-    @property
-    def newest_mtime(self) -> float:
-        newest = 0.0
+    @cached_property
+    def stats(self) -> dict[Path, os.stat_result]:
+        """Its files as they were when first asked, without any that could not be read."""
+        found = {}
         for path, _ in self.files:
             try:
-                newest = max(newest, path.stat().st_mtime)
+                found[path] = path.stat()
             except OSError:
                 continue
-        return newest
+        return found
+
+    @property
+    def newest_mtime(self) -> float:
+        return max((st.st_mtime for st in self.stats.values()), default=0.0)
 
     @property
     def size(self) -> int:
@@ -451,11 +457,19 @@ class Unit:
 
 def _tree_files(directory: Path) -> list[Path]:
     """Regular files under `directory`, without following any symlink."""
-    found = []
-    for base, dirs, names in os.walk(directory, followlinks=False):
-        dirs[:] = [d for d in dirs if not (Path(base) / d).is_symlink()]
-        found += [Path(base) / n for n in names if not (Path(base) / n).is_symlink()]
-    return sorted(found)
+    return sorted(directory / rel for rel in _tree_names(directory))
+
+
+def _tree_names(directory: Path, prefix: str = "") -> Iterator[str]:
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    yield from _tree_names(Path(entry.path), f"{prefix}{entry.name}/")
+                elif not entry.is_symlink():
+                    yield prefix + entry.name
+    except OSError:
+        return
 
 
 def _rel(path: Path, root: Path) -> str:
@@ -724,6 +738,21 @@ def _copy_retrying(src: Path, dest: Path) -> tuple[str, int, int]:
     raise AssertionError("unreachable")
 
 
+def _settled(rel: str, live: os.stat_result | None, copy: os.stat_result | None, entry: dict | None) -> FileResult | None:
+    """The result for a file nothing has happened to since it was last looked at, going by
+    size and time; None when `_ingest_file` has to look closer."""
+    if live is None or copy is None or not entry:
+        return None
+    result = FileResult(rel, "", live.st_size, live.st_mtime_ns)
+    if entry.get("conflict") == [live.st_size, live.st_mtime_ns]:
+        result.status, result.detail = "conflict", _CONFLICT
+    elif entry.get("size") == live.st_size == copy.st_size and entry.get("mtime_ns") == live.st_mtime_ns:
+        result.status, result.sha256 = "unchanged", str(entry.get("sha256", ""))
+    else:
+        return None
+    return result
+
+
 def _ingest_file(
     src: Path, rel: str, dest_dir: Path, manifest: dict[str, dict], *,
     dry_run: bool, sqlite_file: bool = False,
@@ -802,6 +831,8 @@ def ingest_units(
     done from the length of the result."""
     dest_dir = source_dir(root, host, source)
     manifest = load_manifest(root, host, source)
+    before = json.dumps(manifest, sort_keys=True)
+    copies, _ = list_tree(dest_dir)
     results: list[UnitResult] = []
     done_shared: set[str] = set()
     worked = False
@@ -809,21 +840,28 @@ def ingest_units(
         for unit in units:
             if stop is not None and worked and stop():
                 break
-            if not dry_run:
-                _require_present(root)
             result = UnitResult(unit.provider, unit=unit)
+            checked = dry_run
             for path, rel in unit.files:
-                result.files.append(_ingest_file(path, rel, dest_dir, manifest, dry_run=dry_run))
+                known = _settled(rel, unit.stats.get(path), copies.get(rel), manifest.get(rel))
+                if known is None and not checked:
+                    _require_present(root)  # before anything is written
+                    checked = True
+                result.files.append(known or _ingest_file(path, rel, dest_dir, manifest, dry_run=dry_run))
             for path, rel in unit.shared:
                 if rel in done_shared:
                     continue
                 done_shared.add(rel)
+                if not checked:
+                    _require_present(root)
+                    checked = True
                 result.shared.append(_ingest_file(
                     path, rel, dest_dir, manifest, dry_run=dry_run, sqlite_file=path.suffix == ".db"))
             worked = worked or any(f.status in ("copied", "updated") for f in result.files + result.shared)
             results.append(result)
     finally:
-        if not dry_run and results:
+        # Left alone when nothing changed: a new time on it means there is something to index.
+        if not dry_run and results and json.dumps(manifest, sort_keys=True) != before:
             save_manifest(root, host, source, manifest)
     return results
 

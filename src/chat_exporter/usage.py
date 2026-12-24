@@ -679,7 +679,8 @@ def analyze_usage(
         if synced is not None:
             archive_info["sync"] = synced.as_dict()
 
-        fresh = _fresh_sessions(status, synced, local, host, selected, live_set, include_live)
+        unheld, changed = _fresh_sessions(status, synced, local, host, selected, live_set, include_live)
+        fresh = unheld + changed
         if live_set or fresh:
             for item in chain(fresh, iter_discover(live_set) if live_set else ()):
                 if item.error:

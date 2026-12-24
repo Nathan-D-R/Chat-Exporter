@@ -340,7 +340,8 @@ The `archive` entry also has a `sync` entry (what the pre-search sync did) and,
 whenever results are not from the archive alone, a `note` saying why. Live
 stores are scanned in addition to the archive while it is incomplete (a first
 build that has not finished, a failed sync), and always for `agy` and `opencode`,
-which the archive cannot copy. Optional `host` restricts a search or a read to
+which the archive cannot copy. A chat its app rewrote instead of appending to is read
+from the live store on its own, without scanning the rest. Optional `host` restricts a search or a read to
 one machine (its live stores count as the local host), and `include_archive=false`
 leaves the archive out and scans the live stores only.
 A relevance search that covers both alternates between live and archive hits,

@@ -8,7 +8,6 @@ user and assistant prose (and, if asked, tool output).
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import time
 from contextlib import closing
@@ -26,6 +25,7 @@ from .archive import (
     require_archive,
     resolve_root,
 )
+from .io_util import list_tree
 from .parser import Action, ChatSession
 from .providers import PROVIDERS
 from .query import FolderFilter, Phrase
@@ -358,18 +358,6 @@ def unread_sources(root: Path) -> list[str]:
         return []
 
 
-def _unreadable_folders(src_dir: Path) -> dict[str, str]:
-    """Folders under a store that cannot be listed, relative to it, with the reason."""
-    found: dict[str, str] = {}
-
-    def note(exc: OSError) -> None:
-        found[Path(exc.filename).relative_to(src_dir).as_posix()] = exc.strerror or str(exc)
-
-    for _ in os.walk(src_dir, onerror=note):
-        pass
-    return found
-
-
 def _index_source(
     db: sqlite3.Connection, host: str, src_dir: Path, with_tools: bool, report: dict,
     deadline: float | None = None,
@@ -417,13 +405,14 @@ def _index_source(
                 report["indexed"] += 1
     else:
         pending: list[tuple[int, str, str, Path]] = []
+        listed, _ = list_tree(src_dir)
         for unit in iter_units(source, store):
             path = unit.primary[0]
             relpath = path.relative_to(src_dir).as_posix()
             seen.add(relpath)
             try:
                 members = [m for m, _ in unit.files]
-                stats_ = [m.stat() for m in members]
+                stats_ = [listed.get(m.relative_to(src_dir).as_posix()) or m.stat() for m in members]
                 newest = max(x.st_mtime_ns for x in stats_)
                 sig = f"v{INDEX_VERSION}:{len(members)}:{sum(x.st_size for x in stats_)}:{newest}"
             except Exception as exc:
@@ -445,7 +434,7 @@ def _index_source(
             except Exception as exc:
                 report["errors"].append(f"{host}/{source}/{relpath}: {exc}")
     # What sits in a folder that cannot be listed is not gone: keep its rows and say so.
-    blocked = _unreadable_folders(src_dir)
+    _, blocked = list_tree(src_dir)
     report["unreadable_folders"] += len(blocked)
     report["errors"] += [f"{host}/{source}/{folder}: {why}" for folder, why in blocked.items()]
     for relpath in set(known) - seen:

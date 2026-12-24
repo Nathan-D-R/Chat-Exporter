@@ -107,6 +107,32 @@ def open_shared_read(path: Path, *, binary: bool = False) -> IO[Any]:
     return path.open("r", encoding="utf-8", errors="replace")
 
 
+def list_tree(root: Path) -> tuple[dict[str, os.stat_result], dict[str, str]]:
+    """Size and times of every regular file under `root` by relative POSIX path, and the
+    folders that could not be listed, with the reason ("." is `root`). Symlinks are left out.
+
+    On Windows a folder listing already holds these figures, so nothing is opened. They can
+    lag for a file another program has open: use this for the archive, not for live files."""
+    files: dict[str, os.stat_result] = {}
+    blocked: dict[str, str] = {}
+    folders = [("", os.fspath(root))]
+    while folders:
+        prefix, folder = folders.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append((f"{prefix}{entry.name}/", entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        try:
+                            files[prefix + entry.name] = entry.stat(follow_symlinks=False)
+                        except OSError:  # gone since it was listed
+                            continue
+        except OSError as exc:
+            blocked[prefix.rstrip("/") or "."] = exc.strerror or str(exc)
+    return files, blocked
+
+
 def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
     """Stream JSON object records from a JSONL file, skipping blank or partial lines."""
     with open_shared_read(path) as stream:
