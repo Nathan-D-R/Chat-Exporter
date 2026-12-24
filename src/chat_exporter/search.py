@@ -672,12 +672,28 @@ def _page_notice(before: int, after: int, page: int, from_end: bool) -> tuple[st
     return top, bottom
 
 
+def _render_whole(session: ChatSession, max_chars: int, page: int, selection: TurnSelection) -> dict[str, object]:
+    """The one-page account, which has no turns to pick or pages to turn."""
+    if selection.active or page:
+        raise ValueError("detail='summary' covers the whole session on one page; "
+                         "use another detail level to pick turns or pages")
+    content = _collapse_blank_lines(render_session_parts(session, detail="summary")[0]).rstrip() + "\n"
+    cut = len(content) > max_chars
+    if cut:
+        notice = "\n[summary cut here; raise max_chars for the rest]\n"
+        content = content[:max(0, max_chars - len(notice))].rstrip() + notice
+    return {"session": _session_metadata(session), "content": content, "truncated": cut,
+            "page": 0, "pages": 1, "detail": "summary", "from_end": False}
+
+
 def _render_read(
     session: ChatSession, *, include_tools: bool, max_tool_output: int, max_chars: int,
     max_assistant_chars: int, level: str, from_end: bool, page: int,
     selection: TurnSelection = TurnSelection(),
 ) -> dict[str, object]:
     bounded_chars = _bounded(max_chars, DEFAULT_MAX_CHARS, MAX_CHARS)
+    if level == "summary":
+        return _render_whole(session, bounded_chars, page, selection)
     turns: Collection[int] | None = None
     extra: dict[str, object] = {}
     if selection.active:
@@ -787,7 +803,7 @@ def read_session(
 ) -> dict[str, object]:
     """Find one session and render a bounded, readable transcript.
 
-    detail is "outline" (one line per turn), "condensed" (default), "standard" or "full". The legacy
+    detail is "summary" (a one-page account of the whole session), "outline" (one line per turn), "condensed" (default), "standard" or "full". The legacy
     `condensed` flag applies only when detail is not given: True means
     "condensed", False means "full". When the transcript is longer than
     max_chars it is cut between turns: from_end=True keeps the last turns

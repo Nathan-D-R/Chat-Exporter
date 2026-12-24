@@ -11,6 +11,7 @@ from collections.abc import Collection
 from dataclasses import asdict
 from pathlib import Path
 
+from .actions import group_turns, tool_state
 from .parser import ChatRequest, ChatSession, ResponsePart, ToolCall
 from .prompts import display_prompt, prompt_snippet
 
@@ -479,7 +480,7 @@ def _render_request(
 # Outline, condensed and standard detail levels
 # ---------------------------------------------------------------------------
 
-DETAIL_LEVELS = ("outline", "condensed", "standard", "full")
+DETAIL_LEVELS = ("summary", "outline", "condensed", "standard", "full")
 MIN_REPEAT_CHARS = 40
 _SUBAGENT_TOOLS = {"agent", "task", "subagent", "spawn_agent"}
 # Snippet lengths in an outline line; 50 turns fit well inside a default page.
@@ -526,12 +527,6 @@ def _arg_value(tool: ToolCall, *keys: str) -> str:
     return ""
 
 
-def _tool_state(tool: ToolCall) -> str:
-    if tool.is_error or tool.exit_code not in (None, 0):
-        return "error"
-    return "ok" if tool.is_complete else "incomplete"
-
-
 def _subagent_line(tool: ToolCall) -> str:
     sub = tool.subagent
     description = (
@@ -541,7 +536,7 @@ def _subagent_line(tool: ToolCall) -> str:
         or tool.label
     )
     result = (sub.result if sub and sub.result else "") or tool.output
-    line = f"- [subagent {_tool_state(tool)}] {_clip(description, 160)}"
+    line = f"- [subagent {tool_state(tool)}] {_clip(description, 160)}"
     return line + (f" -- {_clip(result, 200)}" if result.strip() else "")
 
 
@@ -550,18 +545,7 @@ def _tool_line(tool: ToolCall) -> str:
     line = f"- tool {tool.label}"
     if preview.strip():
         line += f": {_clip(preview, 120)}"
-    return f"{line} [{_tool_state(tool)}]"
-
-
-def group_turns(requests: list[ChatRequest]) -> list[list[ChatRequest]]:
-    """Group requests into turns; a notification joins the turn before it."""
-    groups: list[list[ChatRequest]] = []
-    for req in requests:
-        if req.is_notification and groups:
-            groups[-1].append(req)
-        else:
-            groups.append([req])
-    return groups
+    return f"{line} [{tool_state(tool)}]"
 
 
 def _error_line(req: ChatRequest) -> str:
@@ -845,6 +829,11 @@ def render_session_parts(
     else:
         header = "\n".join(_render_condensed_header(session))
 
+    if level == "summary":
+        from .summary import render_summary  # it builds on this module
+
+        return header + "\n" + render_summary(session), [], ""
+
     user_reqs = session.user_requests
     if not user_reqs:
         return header, [], "_No messages in this session._"
@@ -910,7 +899,7 @@ def render_session(
 ) -> str:
     """Render a ChatSession as Markdown.
 
-    Detail levels: "outline" is one line per turn; "condensed" keeps user prompts and assistant prose plus one
+    Detail levels: "summary" is a one-page account of the session; "outline" is one line per turn; "condensed" keeps user prompts and assistant prose plus one
     line per subagent or background-task result; "standard" adds one line per
     tool call; "full" renders tool calls with output, metrics and file lists.
     The legacy `condensed` flag maps True to "condensed" and False to "full".

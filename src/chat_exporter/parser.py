@@ -202,6 +202,18 @@ class ToolCall:
 
 
 @dataclass
+class Action:
+    """One file a session changed or one shell command it ran."""
+    kind: str                  # 'file' or 'command'
+    text: str                  # the path, or the command line
+    state: str = "ok"          # 'ok', 'error' or 'incomplete'
+    turn: int | None = None    # as numbered by read_chat_session; None when unknown
+    exit_code: int | None = None
+    helper: str = ""           # who did it, when a helper agent did
+    detail: str = ""           # for a failure, the last line of what it printed
+
+
+@dataclass
 class ResponsePart:
     """A single rendered part of an assistant response."""
     kind: str          # 'text', 'thinking', 'tool_call', 'file_edit', 'warning'
@@ -292,6 +304,12 @@ class ChatSession:
     usage: UsageSummary | None = None
     # Spawned by another agent session rather than started by a person.
     is_subagent: bool = False
+    # What helper agents did in transcripts of their own, which have no turn here.
+    helper_actions: list[Action] = field(default_factory=list)
+    # Files a client lists for the session as a whole instead of per turn.
+    session_edited_files: list[str] = field(default_factory=list)
+    # False when the store says nothing about changed files, so an empty list proves nothing.
+    edited_files_recorded: bool = True
 
     def __post_init__(self) -> None:
         # Providers add their own markers; the opening prompt tells for any of them.
@@ -402,7 +420,7 @@ class ChatSession:
         out: list[str] = []
         for r in self.requests:
             out.extend(r.all_edited_files)
-        return _dedupe(out)
+        return _dedupe(out + self.session_edited_files)
 
 
 # ---------------------------------------------------------------------------

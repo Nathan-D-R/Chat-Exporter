@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import math
 import operator
 import os
@@ -14,12 +15,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from .actions import request_actions
 from .discovery import find_workspace_storage_dirs, get_workspace_name, list_chat_session_files
 from .io_util import iter_jsonl
 from .prompts import title_from_prompts
 from .parser import (
     NANO_AIU_PER_CREDIT,
     USD_PER_AI_CREDIT,
+    Action,
     ChatRequest,
     ChatSession,
     ModelUsage,
@@ -134,6 +137,10 @@ def discover_copilot(config_root: Path | None = None) -> Iterable[DiscoveredSess
 _CLAUDE_EDIT_RESULTS = {"create", "update"}
 
 
+# How a failed Bash result starts; the code is recorded nowhere else.
+_CLAUDE_EXIT_RE = re.compile(r"\s*(?:Error: )?Exit code (\d+)\b")
+
+
 def _claude_result_text(content: Any) -> str:
     """Text of a tool_result block: a bare string, or a list of content items."""
     if isinstance(content, str):
@@ -184,8 +191,10 @@ def _claude_subagent_usage(
     agent_path: Path,
     agent_id: str,
     fallback: dict[str, str] | None = None,
+    actions: list[Action] | None = None,
 ) -> SubagentUsage | None:
-    """Summarize API calls and tokens for one Claude Code subagent transcript."""
+    """Summarize API calls and tokens for one Claude Code subagent transcript.
+    The files it changed and commands it ran are added to `actions`."""
     fallback = fallback or {}
     meta: dict[str, Any] = {}
     meta_path = agent_path.with_name(agent_path.stem + ".meta.json")
@@ -201,11 +210,19 @@ def _claude_subagent_usage(
     calls_by_id: dict[str, dict[str, Any]] = {}
     anon_calls: list[dict[str, Any]] = []
     model_counts: Counter[str] = Counter()
+    work = ChatRequest()  # collects the tool calls; nothing else of it is used
+    tools: dict[str, ToolCall] = {}
     try:
         for item in _jsonl_records(agent_path):
+            message = _dict(item.get("message"))
+            if item.get("type") == "user":
+                content = message.get("content")
+                for block in content if isinstance(content, list) else []:
+                    if _dict(block).get("type") == "tool_result":
+                        _claude_tool_result(block, _dict(item.get("toolUseResult")), tools, work, {}, {})
             if item.get("type") != "assistant":
                 continue
-            message = _dict(item.get("message"))
+            _claude_assistant(item, work, tools, {}, {}, {}, [])
             usage = _dict(message.get("usage"))
             if not usage:
                 continue
@@ -235,6 +252,8 @@ def _claude_subagent_usage(
 
     agent_type = str(meta.get("agentType") or "")
     description = str(meta.get("description") or fallback.get("description") or "")
+    if actions is not None:
+        actions += request_actions(work, helper=description or agent_type or agent_id)
     model = (
         model_counts.most_common(1)[0][0]
         if model_counts
@@ -270,6 +289,9 @@ def _claude_tool_result(
         return
     tool.output = _claude_result_text(block.get("content"))
     tool.is_error = bool(block.get("is_error"))
+
+    if tool.is_error and tool.command and (code := _CLAUDE_EXIT_RE.match(tool.output)):
+        tool.exit_code = int(code.group(1))
 
     if extra.get("interrupted"):
         tool.is_complete = False
@@ -400,6 +422,7 @@ def _claude_build_usage(
     main_calls: list[dict[str, Any]],
     agent_files: dict[str, Path],
     launched_agents: dict[str, dict[str, str]],
+    actions: list[Action],
 ) -> UsageSummary | None:
     """Assemble Claude Code UsageSummary from cost-state, main calls, and subagents."""
     subagent_paths: dict[str, Path] = {}
@@ -413,7 +436,7 @@ def _claude_build_usage(
 
     subagents: list[SubagentUsage] = []
     for agent_id, sub_path in subagent_paths.items():
-        sub = _claude_subagent_usage(sub_path, agent_id, launched_agents.get(agent_id))
+        sub = _claude_subagent_usage(sub_path, agent_id, launched_agents.get(agent_id), actions)
         if sub is not None:
             subagents.append(sub)
 
@@ -575,11 +598,14 @@ def parse_claude(path: Path, agent_files: dict[str, Path] | None = None) -> Chat
         return None
     assert first is not None
     workspace = Path(first.get("cwd") or path.parent.name).name
+    helper_actions: list[Action] = []
     usage_summary = _claude_build_usage(
-        path, last_cost_state, list(main_calls.values()) + anon_calls, agent_files, launched_agents
+        path, last_cost_state, list(main_calls.values()) + anon_calls, agent_files, launched_agents,
+        helper_actions,
     )
     session = ChatSession(path.stem, _title(requests, path.stem), requests[0].timestamp_ms,
-                          model, requests, "claude", workspace, str(path), usage=usage_summary)
+                          model, requests, "claude", workspace, str(path), usage=usage_summary,
+                          helper_actions=helper_actions)
     session.cwd = str(first.get("cwd") or "")
     session.git_branch = str(first.get("gitBranch") or "")
     session.agent_version = str(first.get("version") or "")
@@ -996,7 +1022,7 @@ def parse_agy(
     title = summary.get("title") or _title(requests, path.stem)
     model_id = str(summary.get("agent_name") or "") or transcript_model
     return ChatSession(path.stem, title, created, model_id, requests,
-                       "agy", workspace, str(path), usage=usage_summary)
+                       "agy", workspace, str(path), usage=usage_summary, edited_files_recorded=False)
 
 
 def discover_agy(root: Path | None = None) -> Iterable[DiscoveredSession]:
@@ -1479,7 +1505,7 @@ def _copilot_cli_tool(data: dict[str, Any]) -> ToolCall:
     if isinstance(arguments, dict):
         # The shell tool's command reads better as a command than as JSON.
         command = arguments.get("command")
-        if tool.name == "bash" and isinstance(command, str):
+        if tool.name in ("bash", "powershell") and isinstance(command, str):
             tool.command = command
             tool.message = str(arguments.get("description") or "")
         else:
@@ -1846,6 +1872,8 @@ def parse_copilot_cli(
     usage_records: list[tuple[dict[str, Any], dict[str, Any], ChatRequest | None, int]] = []
     fallback_records: list[tuple[dict[str, Any], dict[str, Any], ChatRequest | None, int]] = []
     sqlite_turns: set[int] = set()
+    # Changed files are listed when the client closes, once per time the session was open.
+    changed_files: list[str] | None = None
 
     for event in _jsonl_records(path):
         kind = event.get("type")
@@ -1884,6 +1912,10 @@ def parse_copilot_cli(
             for key in (event.get("agentId"), data.get("agentId"), data.get("toolCallId")):
                 if isinstance(key, str) and key and key not in subagent_meta:
                     subagent_meta[key] = meta_entry
+        elif kind == "session.shutdown":
+            listed = _dict(data.get("codeChanges")).get("filesModified")
+            if isinstance(listed, list):
+                changed_files = (changed_files or []) + [p for p in listed if isinstance(p, str)]
         elif kind == "session.usage_record":
             usage_records.append((event, data, current, turn_index))
         elif kind == "model.model_call_success":
@@ -1954,6 +1986,7 @@ def parse_copilot_cli(
         session_id, title or _title(requests, session_id), created_ms or requests[0].timestamp_ms,
         requests[0].model_id, requests, provider, workspace, str(path),
         agent_version=version, cwd=cwd, usage=usage_summary,
+        session_edited_files=changed_files or [], edited_files_recorded=changed_files is not None,
     )
     return session
 

@@ -128,6 +128,7 @@ chat-exporter --root copilot-cli=<BACKUP_ROOT>/.copilot
 # without running a long-lived MCP process)
 chat-exporter search ledger rounding --provider claude --recent-days 14
 chat-exporter search '"release notes" draft' --since 2026-01-01 --until 2026-01-31
+chat-exporter read claude <SESSION_ID> --detail summary
 chat-exporter read claude <SESSION_ID> --detail standard --max-chars 12000
 chat-exporter usage --recent-days 30 --group-by provider
 chat-exporter usage --provider copilot-cli --group-by subagent --json
@@ -140,7 +141,7 @@ three read-only CLI subcommands that wrap the same search, read, and usage
 analysis logic as the MCP server:
 
 - `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--limit`, `--sort-by relevance|recent`, `--include-tool-output`, `--include-subagents`, `--no-archive`, `--json`).
-- `chat-exporter read <PROVIDER> <SESSION_ID>`: print a bounded transcript (`--detail outline|condensed|standard|full`, `--last-turns`, `--start-turn`, `--end-turn`, `--query`, `--max-chars`, `--page`, `--from-start`, `--host`, `--no-archive`, `--json`).
+- `chat-exporter read <PROVIDER> <SESSION_ID>`: print a bounded transcript (`--detail summary|outline|condensed|standard|full`, `--last-turns`, `--start-turn`, `--end-turn`, `--query`, `--max-chars`, `--page`, `--from-start`, `--host`, `--no-archive`, `--json`).
 - `chat-exporter usage`: summarize API calls, tokens, AI credits, USD spend, and subagent usage (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--session-id`, `--group-by session|model|provider|subagent|day`, `--limit`, `--root NAME=PATH`, `--no-archive`, `--json`).
 
 ## Output
@@ -182,8 +183,9 @@ to each turn.
 
 Depth varies by provider, since each stores a different amount. Copilot,
 Claude Code, Codex, and OpenCode all record tool output, per-turn timing, and
-token usage; shell exit codes come from Copilot, Codex, and OpenCode, and
-Claude Code contributes its subagent transcripts, joined back onto the call
+token usage; shell exit codes come from Copilot, Codex, OpenCode, and failed
+commands in Claude Code. Copilot CLI and Desktop list changed files only once
+the client has closed the session, for the session as a whole. Claude Code contributes its subagent transcripts, joined back onto the call
 that launched them. AGY stores the least, since its transcripts are decoded
 from an undocumented protobuf. Fields a format does not preserve are simply
 omitted.
@@ -241,6 +243,11 @@ each search or read), so an export is not required before searching. The `search
 session IDs; pass a result to `read_chat_session` for a bounded transcript.
 `read_chat_session` takes a `detail` level:
 
+- `summary`: a one-page account of the whole session: the first request, how it
+  ended, files changed, failed commands with their exit code and last line of
+  output, helper agents with their models and tokens, and cost. It covers what
+  Claude Code's helper agents did in their own transcripts too. Where an app does not
+  record something it says so, and files changed by a shell command are not detected.
 - `outline`: one line per turn with its number, time, the start of the prompt
   and of the final reply, and how many tool calls and subagents it had. A
   50-turn session fits in one call, so use it to find the turn you want.

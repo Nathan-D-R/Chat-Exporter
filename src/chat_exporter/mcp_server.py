@@ -37,7 +37,8 @@ mcp = FastMCP(
         "read_chat_session returns a condensed view by default (user prompts, "
         "assistant prose, one line per subagent or background-task result); "
         "detail=\"standard\" adds one line per tool call and detail=\"full\" "
-        "adds tool output and metrics. For a long session, start with "
+        "adds tool output and metrics. To learn what a session did and how it ended, "
+        "use detail=\"summary\". For a long session, start with "
         "detail=\"outline\" (one line per turn) or pass query to get only the turns "
         "that mention something, then read those turns with start_turn and end_turn; "
         "last_turns=N reads the last N. Long transcripts keep the LAST turns "
@@ -128,7 +129,7 @@ def read_chat_session(
     max_chars: int = DEFAULT_MAX_CHARS,
     condensed: bool | None = None,
     max_assistant_chars: int = 2_000,
-    detail: Literal["outline", "condensed", "standard", "full"] | None = None,
+    detail: Literal["summary", "outline", "condensed", "standard", "full"] | None = None,
     from_end: bool = True,
     page: int = 0,
     host: str | None = None,
@@ -145,7 +146,10 @@ def read_chat_session(
     origin and host say where it came from. Set include_archive=False to read
     the live stores only.
 
-    detail picks how much to show. "outline": one line per turn with its number,
+    detail picks how much to show. "summary": a one-page account of the whole
+    session: what was asked, how it ended, files changed, failed commands,
+    helper agents with their models, and cost. It says so where the app did not
+    record something, and it takes no turn range, query or page. "outline": one line per turn with its number,
     time, the start of the prompt and of the final reply, and tool and subagent
     counts; use it to find the turn you want. "condensed" (default): user prompts and
     assistant prose plus one line per subagent or background-task result.
