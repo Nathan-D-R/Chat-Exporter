@@ -20,6 +20,8 @@ def tool_state(tool: ToolCall) -> str:
         return "refused"
     if tool.is_error or tool.exit_code not in (None, 0):
         return "error"
+    if tool.is_launch:
+        return "started"
     return "ok" if tool.is_complete else "incomplete"
 
 

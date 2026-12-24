@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .actions import group_turns, tool_state
-from .parser import ChatRequest, ChatSession, ResponsePart, ToolCall
+from .parser import ChatRequest, ChatSession, ToolCall, _epoch_ms
 from .prompts import display_prompt, prompt_snippet
 
 
@@ -83,20 +83,47 @@ def _truncate(text: str, limit: int) -> str:
     return f"{kept}\n... [{len(text) - len(kept):,} more characters truncated]"
 
 
-def _bound_middle(compact: str, limit: int) -> str:
-    """Keep the start and end of `compact` when it exceeds `limit`."""
-    if limit <= 0 or len(compact) <= limit:
-        return compact
-    marker = " [assistant response condensed] "
-    if limit <= len(marker):
-        return marker[:limit]
-    head = max(1, (limit - len(marker)) // 2)
-    tail = limit - len(marker) - head
-    return compact[:head].rstrip() + marker + compact[-tail:].lstrip()
+def _cut_after(text: str, limit: int) -> int:
+    """Where to end the first part of `text` within `limit` characters: after a paragraph,
+    else a line, a sentence or a word, as long as that keeps at least half of `limit`."""
+    for boundary in (r"\n\n", r"\n", r"[.!?][)\"'*_`]*\s", r"\s"):
+        ends = [m.end() for m in re.finditer(boundary, text[:limit])]
+        if ends and ends[-1] >= limit // 2:
+            return ends[-1]
+    return limit
 
 
-def _condense_assistant_text(text: str, limit: int) -> str:
-    """Keep readable assistant prose while dropping embedded detail blocks."""
+def _cut_before(text: str, limit: int) -> int:
+    """Where to start the last part of `text`, by the same rules."""
+    start = len(text) - limit
+    before = max(0, start - 4)  # a break right in front of the window counts
+    window = text[before:start + limit // 2]
+    for boundary in (r"\n\n", r"\n", r"[.!?][)\"'*_`]*\s", r"\s"):
+        ends = [before + m.end() for m in re.finditer(boundary, window)]
+        if found := next((end for end in ends if end >= start), None):
+            return found
+    return start
+
+
+def _bound_middle(text: str, limit: int) -> str:
+    """Keep the start and end of `text` when it exceeds `limit`, cut at natural breaks,
+    and say how much was left out between them."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+
+    def marker(count: int) -> str:
+        return f"[... {count:,} characters left out ...]"
+
+    room = limit - len(marker(len(text))) - 4  # the blank lines around it
+    if room < 40:  # too little to say anything
+        return marker(len(text))[:limit]
+    head = text[:_cut_after(text, room // 2)].rstrip()
+    tail = text[_cut_before(text, room - room // 2):].strip("\n").rstrip()
+    return f"{head}\n\n{marker(len(text) - len(head) - len(tail))}\n\n{tail}"
+
+
+def _condense_assistant_text(text: str) -> str:
+    """Assistant prose on one line, without embedded detail blocks and code."""
     text = _DETAILS_RE.sub("", text)
     lines: list[str] = []
     in_fence = False
@@ -106,13 +133,12 @@ def _condense_assistant_text(text: str, limit: int) -> str:
             continue
         if not in_fence and line.strip():
             lines.append(line.strip())
-    compact = _MULTI_SPACE_RE.sub(" ", " ".join(lines)).strip()
-    return _bound_middle(compact, limit)
+    return _MULTI_SPACE_RE.sub(" ", " ".join(lines)).strip()
 
 
 def _prose_paragraphs(text: str) -> list[str]:
     """Assistant prose as paragraphs (blank-line separated), without detail
-    blocks and code fences; each paragraph is one whitespace-collapsed line."""
+    blocks and code fences. Line breaks and indentation stay: lists and tables need them."""
     text = _DETAILS_RE.sub("", text)
     paragraphs: list[str] = []
     current: list[str] = []
@@ -124,12 +150,13 @@ def _prose_paragraphs(text: str) -> list[str]:
         if in_fence:
             continue
         if line.strip():
-            current.append(line.strip())
+            indent = line[:len(line) - len(line.lstrip())]
+            current.append(indent + _MULTI_SPACE_RE.sub(" ", line.strip()))
         elif current:
-            paragraphs.append(_MULTI_SPACE_RE.sub(" ", " ".join(current)).strip())
+            paragraphs.append("\n".join(current))
             current = []
     if current:
-        paragraphs.append(_MULTI_SPACE_RE.sub(" ", " ".join(current)).strip())
+        paragraphs.append("\n".join(current))
     return paragraphs
 
 
@@ -426,6 +453,9 @@ def _render_request(
         lines.append(f"**Background task** ({ts})")
         lines.append("")
         lines.append(_notification_line(req))
+        report = re.search(r"<result>(.*)</result>", req.user_text, re.DOTALL)
+        if report and len(" ".join(report.group(1).split())) > _NOTE_RESULT_CHARS:  # the line cuts it
+            lines += ["", _balance_fences(_truncate(report.group(1).strip(), max_output))]
     else:
         lines.append("**User**")
         lines.append("")
@@ -486,6 +516,7 @@ _SUBAGENT_TOOLS = {"agent", "task", "subagent", "spawn_agent"}
 # Snippet lengths in an outline line; 50 turns fit well inside a default page.
 _OUTLINE_PROMPT_CHARS = 110
 _OUTLINE_REPLY_CHARS = 150
+_NOTE_RESULT_CHARS = 200
 # A reply cut below this says nothing, so it is left out instead.
 _MIN_PROSE_CHARS = 100
 
@@ -506,7 +537,7 @@ def _notification_line(req: ChatRequest) -> str:
     summary = _note_field(req.user_text, "summary") or "(no summary)"
     result = _note_field(req.user_text, "result")
     line = f"- [background task {status}] {_clip(summary, 160)}"
-    return line + (f" -- {_clip(result, 200)}" if result else "")
+    return line + (f" -- {_clip(result, _NOTE_RESULT_CHARS)}" if result else "")
 
 
 def _is_subagent(tool: ToolCall) -> bool:
@@ -535,7 +566,8 @@ def _subagent_line(tool: ToolCall) -> str:
         or tool.summary
         or tool.label
     )
-    result = (sub.result if sub and sub.result else "") or tool.output
+    # What a launch returns is the client's own text; the agent's report arrives later.
+    result = "" if tool_state(tool) == "started" else (sub.result if sub else "") or tool.output
     line = f"- [subagent {tool_state(tool)}] {_clip(description, 160)}"
     return line + (f" -- {_clip(result, 200)}" if result.strip() else "")
 
@@ -588,33 +620,36 @@ def _prose_limits(lengths: list[int], budget: int) -> list[int]:
     return limits
 
 
-def _bound_prose(
-    segments: list[tuple[str, str, list[tuple[str, str]]]], budget: int
-) -> list[tuple[str, str, list[tuple[str, str]]]]:
+# (kind, text, new, time): kind is prose, line, note or error; for prose, `new` lists
+# the (key, paragraph) pairs that are first copies, and `time` is when it was written.
+_Segment = tuple[str, str, list[tuple[str, str]], int]
+
+
+def _bound_prose(segments: list[_Segment], budget: int) -> list[_Segment]:
     """Fit a turn's prose segments into `budget` characters; one line stands in
     for the segments left out."""
-    limits = iter(_prose_limits([len(text) for kind, text, _ in segments if kind == "prose"], budget))
-    out: list[tuple[str, str, list[tuple[str, str]]]] = []
+    limits = iter(_prose_limits([len(text) for kind, text, *_ in segments if kind == "prose"], budget))
+    out: list[_Segment] = []
     marker = -1
     omitted = 0
-    for kind, text, new in segments:
+    for kind, text, new, when in segments:
         if kind == "prose":
             limit = next(limits)
             if limit <= 0:
                 omitted += 1
                 if marker < 0:
                     marker = len(out)
-                    out.append(("note", "", []))
+                    out.append(("note", "", [], 0))
                 continue
             text = _bound_middle(text, limit)
-        out.append((kind, text, new))
+        out.append((kind, text, new, when))
     if omitted:
-        out[marker] = ("note", f"[{omitted} other assistant message{'s' * (omitted > 1)} omitted]", [])
+        out[marker] = ("note", f"[{omitted} other assistant message{'s' * (omitted > 1)} omitted]", [], 0)
     return out
 
 
 def _outline_blocks(requests: list[ChatRequest], turns: Collection[int] | None) -> list[str]:
-    """One line per turn: number, time, prompt, final reply, tool and subagent counts."""
+    """One line per turn: number, time, prompt, final reply, and counts of assistant updates, tools and subagents."""
     blocks: list[str] = []
     for number, group in enumerate(group_turns(requests), start=1):
         if turns is not None and number not in turns:
@@ -627,7 +662,7 @@ def _outline_blocks(requests: list[ChatRequest], turns: Collection[int] | None) 
             prompt = prompt_snippet(first.user_text)
         replies = [
             text for req in group for part in req.response_parts if part.kind == "text"
-            if (text := _condense_assistant_text(part.text, 0))
+            if (text := _condense_assistant_text(part.text))
         ]
         reply = next((r for r in reversed(replies) if len(r) >= _MIN_PROSE_CHARS),
                      replies[-1] if replies else "(no reply)")
@@ -636,7 +671,7 @@ def _outline_blocks(requests: list[ChatRequest], turns: Collection[int] | None) 
         fields = [
             f"{number}. {when}", f"User: {_clip(prompt, _OUTLINE_PROMPT_CHARS)}",
             f"Assistant: {_clip(reply, _OUTLINE_REPLY_CHARS)}",
-            f"tools: {len(calls) - subagents}, subagents: {subagents}",
+            f"updates: {len(replies)}, tools: {len(calls) - subagents}, subagents: {subagents}",
         ]
         if group[-1].error_code or group[-1].is_incomplete:
             fields.append("interrupted" if group[-1].error_code == "canceled" else "error")
@@ -646,26 +681,25 @@ def _outline_blocks(requests: list[ChatRequest], turns: Collection[int] | None) 
 
 def _summary_blocks(
     requests: list[ChatRequest], detail: str, max_assistant_chars: int,
-    turns: Collection[int] | None = None,
+    turns: Collection[int] | None = None, shortened: set[int] | None = None,
 ) -> list[str]:
-    """One Markdown block per turn for the condensed and standard levels."""
+    """One Markdown block per turn for the condensed and standard levels. The numbers of
+    turns whose replies did not fit are added to `shortened`."""
     seen: dict[str, int] = {}
     blocks: list[str] = []
     for number, group in enumerate(group_turns(requests), start=1):
         if turns is not None and number not in turns:
             continue
-        # (kind, text, new): kind is prose, line, note or error; for prose, `new`
-        # lists (key, paragraph) pairs that are first copies.
-        segments: list[tuple[str, str, list[tuple[str, str]]]] = []
+        segments: list[_Segment] = []
         for req in group:
             if req.is_notification:
-                segments.append(("line", _notification_line(req), []))
+                segments.append(("line", _notification_line(req), [], 0))
             for part in req.response_parts:
                 if part.kind == "text" and part.text.strip():
                     prose: list[str] = []
                     new: list[tuple[str, str]] = []
                     for paragraph in _prose_paragraphs(part.text):
-                        key = paragraph.casefold()
+                        key = " ".join(paragraph.split()).casefold()
                         if len(key) >= MIN_REPEAT_CHARS and key in seen:
                             prose.append(f"[repeated from turn {seen[key]}]")
                         else:
@@ -673,20 +707,22 @@ def _summary_blocks(
                                 new.append((key, paragraph))
                             prose.append(paragraph)
                     if prose:
-                        segments.append(("prose", "\n\n".join(prose), new))
+                        segments.append(("prose", "\n\n".join(prose), new, part.timestamp_ms))
                 elif part.kind == "tool_call" and part.tool:
                     if _is_subagent(part.tool):
-                        segments.append(("line", _subagent_line(part.tool), []))
+                        segments.append(("line", _subagent_line(part.tool), [], 0))
                     elif detail == "standard":
-                        segments.append(("line", _tool_line(part.tool), []))
+                        segments.append(("line", _tool_line(part.tool), [], 0))
             if req.error_code or req.is_incomplete:
-                segments.append(("error", _error_line(req), []))
+                segments.append(("error", _error_line(req), [], 0))
 
         # The prose limit applies per turn, as in the old condensed view.
         if max_assistant_chars > 0:
-            segments = _bound_prose(segments, max_assistant_chars)
+            whole, segments = segments, _bound_prose(segments, max_assistant_chars)
+            if shortened is not None and segments != whole:
+                shortened.add(number)
         # Only a paragraph that is shown whole can be pointed to later.
-        for kind, text, new in segments:
+        for kind, text, new, _ in segments:
             if kind == "prose":
                 for key, paragraph in new:
                     if paragraph in text:
@@ -700,10 +736,10 @@ def _summary_blocks(
         lines = ["---", "", f"### Turn {number}", ""] + lead
         body: list[str] = []
         previous = ""
-        for kind, text, _ in segments:
+        for kind, text, _, when in segments:
             if body:
                 body.append("\n" if kind == "line" and previous == "line" else "\n\n")
-            body.append(text)
+            body.append(f"[{_epoch_ms(when).astimezone():%Y-%m-%d %H:%M}]\n{text}" if when else text)
             previous = kind
         if body:
             lines += ["**Assistant**", "", "".join(body), ""]
@@ -814,11 +850,14 @@ def render_session_parts(
     detail: str | None = None,
     group_notifications: bool = False,
     turns: Collection[int] | None = None,
+    shortened: set[int] | None = None,
 ) -> tuple[str, list[str], str]:
     """Render a session as (header, one block per turn, footer).
 
     `turns` limits the blocks to those turn numbers, which keep their place in
     the whole session; the footer, which covers the whole session, is then left out.
+    `shortened`, when given, collects the numbers of turns whose replies were cut to fit
+    `max_assistant_chars`.
 
     Joining the three with newlines gives the whole transcript; callers that
     page a long transcript cut between blocks so no turn is split.
@@ -841,7 +880,7 @@ def render_session_parts(
     if level == "outline":
         return header, _outline_blocks(user_reqs, turns), ""
     if level != "full":
-        return header, _summary_blocks(user_reqs, level, max(0, max_assistant_chars), turns), ""
+        return header, _summary_blocks(user_reqs, level, max(0, max_assistant_chars), turns, shortened), ""
 
     def render(req: ChatRequest, index: int, turn_header: bool = True) -> str:
         return _render_request(

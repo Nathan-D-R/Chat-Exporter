@@ -512,10 +512,15 @@ def search_history(
             )
             live_hits = [{**hit, "host": local, "origin": "live"} for hit in response["results"]]
     _explain(archive_info, synced, complete, status)
+    _tidy_archive_info(archive_info, status)
+    current = os.environ.get("CLAUDE_CODE_SESSION_ID")  # which chat started this process
     response["results"] = _merge_hits(
         live_hits, archived, _bounded(limit, DEFAULT_LIMIT, MAX_LIMIT),
         by_recency=not terms or sort_by == "recent",
     )
+    for hit in response["results"]:
+        if current and (hit["provider"], hit["session_id"], hit["host"]) == ("claude", current, local):
+            hit["is_current_session"] = True
     response["providers"] = list(selected)
     response["host"] = local
     response["archive"] = archive_info
@@ -530,6 +535,17 @@ def _explain(info: dict[str, object], synced: SyncResult | None, complete: bool,
         info["note"] = (synced.message if synced is not None else "") or (
             "The archive may be missing recent sessions; the live stores were scanned too. "
             "Run `chat-exporter archive sync` to bring it up to date.")
+
+
+def _tidy_archive_info(info: dict[str, object], status: ArchiveStatus) -> None:
+    """Say each thing once: `note` explains, and what only repeats it goes."""
+    info.pop("message", None)
+    sync = info.get("sync")
+    if isinstance(sync, dict):
+        if sync["status"] == status.state:  # disabled or unavailable, for the same reason
+            del info["sync"]
+        elif sync.get("message") == info.get("note"):
+            sync.pop("message", None)
 
 
 def _archive_hits(
@@ -759,6 +775,7 @@ def _render_read(
         chosen, total_turns, summary = _select_turns(session, selection, level)
         turns = set(chosen)
         extra = {"selected_turns": chosen, "total_turns": total_turns}
+    shortened: set[int] = set()
     header, blocks, footer = render_session_parts(
         session,
         include_tools=include_tools,
@@ -770,7 +787,9 @@ def _render_read(
         detail=level,
         group_notifications=True,
         turns=turns,
+        shortened=shortened,
     )
+    numbers = sorted(turns) if turns is not None else range(1, len(blocks) + 1)
     if selection.active:
         header += f"\n_{summary}_\n"
     if footer and blocks:
@@ -799,7 +818,10 @@ def _render_read(
         top, bottom = _page_notice(before, after, page, from_end)
         parts = [header] + ([top] if top else []) + chosen + ([bottom] if bottom else [])
     else:
+        shown = set()
         parts = [header]
+    if level in ("condensed", "standard"):
+        extra["shortened_turns"] = [numbers[i] for i in sorted(shown) if numbers[i] in shortened]
     content = _collapse_blank_lines("\n".join(parts)).rstrip() + "\n"
     return {
         "session": _session_metadata(session),

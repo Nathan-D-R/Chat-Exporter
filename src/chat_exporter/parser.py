@@ -174,6 +174,7 @@ class ToolCall:
     is_error: bool = False
     is_refused: bool = False     # permission was denied, so it never ran
     is_complete: bool = True
+    is_launch: bool = False      # started a background agent, and returned before it finished
     # terminal-specific
     command: str = ""
     cwd: str = ""
@@ -221,6 +222,7 @@ class ResponsePart:
     text: str = ""
     tool: ToolCall | None = None
     file_path: str = ""
+    timestamp_ms: int = 0  # when this part was written, where the app records it
 
 
 @dataclass

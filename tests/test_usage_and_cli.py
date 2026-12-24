@@ -536,9 +536,9 @@ class AgyAndCodexUsageTests(unittest.TestCase):
                 "INSERT INTO steps VALUES (?, ?, ?)",
                 [
                     (0, 14, _pb_field(19, _pb_field(2, b"first prompt"))),
-                    (2, 101, _pb_field(114, _pb_field(1, b"first answer"))),
+                    (2, 15, _pb_field(20, _pb_field(1, b"first answer"))),
                     (3, 14, _pb_field(19, _pb_field(2, b"second prompt"))),
-                    (5, 101, _pb_field(114, _pb_field(1, b"second answer"))),
+                    (5, 15, _pb_field(20, _pb_field(1, b"second answer"))),
                 ],
             )
             db.commit()

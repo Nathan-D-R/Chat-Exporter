@@ -224,7 +224,7 @@ class ProseBudgetTests(unittest.TestCase):
         text = render_session(_chat(_turn(1, "go", *narration, final)), detail="condensed",
                               max_assistant_chars=2000)
         self.assertIn(final, text)
-        self.assertNotIn("[assistant response condensed]", text)
+        self.assertNotIn("characters left out", text)
         self.assertIn("Now checking part 29.", text)  # the latest narration is kept
         self.assertNotIn("Now checking part 0.", text)
         self.assertRegex(text, r"\[\d+ other assistant messages omitted\]")
@@ -256,8 +256,8 @@ class OutlineTests(unittest.TestCase):
         lines = [l for l in render_session(session, detail="outline").splitlines() if " | " in l]
         self.assertEqual(len(lines), 2)
         self.assertRegex(lines[0], r"^1\. \d{4}-\d\d-\d\d \d\d:\d\d \| User: Polish the lens \| "
-                                   r"Assistant: The lens is polished .*\.\.\. \| tools: 2, subagents: 1$")
-        self.assertIn("(no reply) | tools: 0, subagents: 0", lines[1])
+                                   r"Assistant: The lens is polished .*\.\.\. \| updates: 3, tools: 2, subagents: 1$")
+        self.assertIn("(no reply) | updates: 0, tools: 0, subagents: 0", lines[1])
 
     def test_fifty_long_turns_fit_in_one_call(self):
         requests = [_turn(n, "question " * 200, "answer " * 500) for n in range(1, 51)]

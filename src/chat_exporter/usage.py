@@ -17,6 +17,7 @@ from .query import parse_bound
 from .search import (
     _bounded,
     _explain,
+    _tidy_archive_info,
     _fresh_sessions,
     _fresher_live_copy,
     _live_providers,
@@ -759,6 +760,7 @@ def analyze_usage(
             archive_info["note"] = status.message
 
         _explain(archive_info, synced, complete, status)
+        _tidy_archive_info(archive_info, status)
 
     result = _aggregate_records(
         list(by_key.values()),

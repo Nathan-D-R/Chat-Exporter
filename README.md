@@ -251,15 +251,17 @@ session IDs; pass a result to `read_chat_session` for a bounded transcript.
   Claude Code's helper agents did in their own transcripts too. Where an app does not
   record something it says so. A file changed by a shell command is not in the list.
 - `outline`: one line per turn with its number, time, the start of the prompt
-  and of the final reply, and how many tool calls and subagents it had. A
+  and of the final reply, and how many assistant updates, tool calls and
+  subagents it had. A
   50-turn session fits in one call, so use it to find the turn you want.
 - `condensed` (default): user prompts, assistant prose, and one line per
   subagent or background-task result (status plus the first 200 characters of
-  the result). No tool calls, tool output, or metrics.
+  the result; `started` means launched in the background). Each assistant update
+  begins with its time where the app records one. No tool calls, tool output, or metrics.
 - `standard`: condensed plus one line per tool call with its name, a short
   argument preview, and ok or error.
-- `full`: tool calls with output (bounded by `max_tool_output`), metrics, and
-  file lists.
+- `full`: tool calls with output and long background-task results (both bounded by
+  `max_tool_output`), metrics, and file lists.
 
 The older `condensed` flag still works when `detail` is not given: true means
 `condensed`, false means `full`. In condensed and standard output, an assistant
@@ -267,6 +269,9 @@ paragraph (40 characters or more) that already appeared earlier in the session
 shows as `[repeated from turn N]`. Each turn's assistant prose is bounded by
 `max_assistant_chars` (2,000 by default). The turn's final reply gets that space
 first; earlier messages share what is left, and a line says how many were omitted.
+A reply that does not fit is cut at a paragraph, line or sentence, with the number of
+characters left out, and `shortened_turns` lists the turns on the page where that
+happened. Read those with a larger `max_assistant_chars`, or 0 for no limit.
 
 Text a client injects into prompts is not shown as if someone had typed it: below
 `full`, an instructions or environment block becomes `[instructions preamble
@@ -288,7 +293,8 @@ and so on. With `from_end=false` the first turns are kept and `page` moves
 forward. A single turn longer than a page is split at line boundaries across
 pages, each part marked, so `page` reaches all of it. Turn numbers are the same
 at every detail level (a background-task notification joins the turn before it). The result reports `truncated`, `page` and `pages`. Each
-`search_chat_history` result carries `last_activity_at`, `turns` and `is_subagent`.
+`search_chat_history` result carries `last_activity_at`, `turns` and `is_subagent`, and
+`is_current_session` on the Claude Code chat the server was started from.
 
 All folders are searched by default. `folder` (an absolute path) keeps only sessions that
 started in that folder or below it, and `include_subfolders=false` leaves out the ones

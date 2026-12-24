@@ -325,6 +325,7 @@ def _claude_tool_result(
         if isinstance(named, str):
             request.edited_files.append(named)
 
+    tool.is_launch = extra.get("status") == "async_launched"
     agent_id = extra.get("agentId")
     if isinstance(agent_id, str) and agent_id:
         desc = str(extra.get("description") or "") or tool.message
@@ -568,6 +569,7 @@ def parse_claude(path: Path, agent_files: dict[str, Path] | None = None) -> Chat
     anon_calls: list[dict[str, Any]] = []
     launched_agents: dict[str, dict[str, str]] = {}
     last_cost_state: dict[str, Any] | None = None
+    latest_ms = 0
     model = ""
     first: dict[str, Any] | None = None
     for item in _jsonl_records(path):
@@ -599,16 +601,24 @@ def parse_claude(path: Path, agent_files: dict[str, Path] | None = None) -> Chat
                 continue
             text = _text(content)
             if text:
+                sent_ms = _ms(item.get("timestamp"))
+                if item.get("isCompactSummary"):  # can carry a time from before the turn it follows
+                    sent_ms = max(sent_ms, latest_ms)
+                latest_ms = max(sent_ms, latest_ms)
                 current = ChatRequest(
-                    request_id=item.get("uuid", ""), timestamp_ms=_ms(item.get("timestamp")),
+                    request_id=item.get("uuid", ""), timestamp_ms=sent_ms,
                     user_text=text,
                     is_notification=text.lstrip().startswith("<task-notification>"),
                 )
                 requests.append(current)
         elif role == "assistant" and current:
             model = message.get("model") or model
+            known = len(current.response_parts)
             _claude_assistant(item, current, tools, usage_seen, thinking_seen, main_calls, anon_calls)
             end_ms = _ms(item.get("timestamp"))
+            latest_ms = max(end_ms, latest_ms)
+            for part in current.response_parts[known:]:
+                part.timestamp_ms = end_ms
             if end_ms and current.timestamp_ms:
                 current.total_elapsed_ms = max(end_ms - current.timestamp_ms, 0)
     if not requests:
@@ -737,6 +747,15 @@ def _codex_command(tool: ToolCall, item: dict[str, Any], event: dict[str, Any]) 
         tool.duration_ms = completed - started
 
 
+def _codex_launched(output: str) -> bool:
+    """True when what spawn_agent returned names the new agent; a failure is plain text."""
+    try:
+        data = _dict(json.loads(output))
+    except ValueError:
+        return False
+    return bool(data.get("agent_id") or data.get("task_name"))
+
+
 def parse_codex(path: Path) -> ChatSession | None:
     requests: list[ChatRequest] = []
     current: ChatRequest | None = None
@@ -804,7 +823,8 @@ def parse_codex(path: Path) -> ChatSession | None:
                 requests.append(current)
                 last_tool = None
             elif role == "assistant" and current and text:
-                current.response_parts.append(ResponsePart("text", text=text))
+                current.response_parts.append(
+                    ResponsePart("text", text=text, timestamp_ms=_ms(row.get("timestamp"))))
         elif kind in ("function_call", "custom_tool_call") and current:
             tool = ToolCall(
                 call_id=payload.get("call_id", ""),
@@ -819,6 +839,7 @@ def parse_codex(path: Path) -> ChatSession | None:
             part = tool_calls.get(payload.get("call_id", ""))
             if part and part.tool and not part.tool.output:
                 part.tool.output = _text(payload.get("output"))
+                part.tool.is_launch = part.tool.name == "spawn_agent" and _codex_launched(part.tool.output)
         elif kind == "reasoning" and current:
             thinking = _text(payload.get("summary"))
             if thinking:
@@ -873,49 +894,39 @@ def _varint(data: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("truncated varint")
 
 
-def _protobuf_strings(data: bytes, prefix: str = "", depth: int = 0) -> list[tuple[str, str]]:
-    """Extract UTF-8 leaf strings from an unknown protobuf without credentials or descriptors."""
-    found: list[tuple[str, str]] = []
-    pos = 0
-    try:
-        while pos < len(data):
-            tag, pos = _varint(data, pos)
-            field, wire = tag >> 3, tag & 7
-            path = f"{prefix}.{field}" if prefix else str(field)
-            if not field or wire in (3, 4):
-                return []
-            if wire == 0:
-                _, pos = _varint(data, pos)
-            elif wire == 1:
-                pos += 8
-            elif wire == 5:
-                pos += 4
-            elif wire == 2:
-                size, pos = _varint(data, pos)
-                value = data[pos:pos + size]
-                pos += size
-                nested = _protobuf_strings(value, path, depth + 1) if depth < 7 else []
-                if nested:
-                    found.extend(nested)
+def _protobuf_text(data: bytes, *path: int) -> str:
+    """The string at one field path of a protobuf message, or ''. Reads nothing else."""
+    for number in path:
+        found = b""
+        pos = 0
+        try:
+            while pos < len(data):
+                tag, pos = _varint(data, pos)
+                wire = tag & 7
+                if wire == 0:
+                    _, pos = _varint(data, pos)
+                elif wire in (1, 5):
+                    pos += 8 if wire == 1 else 4
+                elif wire == 2:
+                    size, pos = _varint(data, pos)
+                    if tag >> 3 == number:
+                        found = data[pos:pos + size]
+                    pos += size
                 else:
-                    try:
-                        text = value.decode("utf-8")
-                    except UnicodeDecodeError:
-                        continue
-                    if text and sum(c.isprintable() or c in "\n\r\t" for c in text) / len(text) > .97:
-                        found.append((path, text))
-            else:
-                return []
-    except (ValueError, IndexError):
-        return []
-    return found
+                    return ""
+        except (ValueError, IndexError):
+            return ""
+        data = found
+    return data.decode("utf-8", "replace")
 
 
 def _agy_transcript_usage(
     transcript_path: Path,
     requests: list[ChatRequest],
+    parts: dict[int, ResponsePart],
 ) -> tuple[UsageSummary | None, str]:
-    """Attach per-step tokens, models, and timestamps from AGY's transcript.jsonl."""
+    """Attach per-step tokens, models, and timestamps from AGY's transcript.jsonl. `parts`
+    holds the replies by step number."""
     if not transcript_path.is_file():
         return None, ""
     turn_starts: list[tuple[int, ChatRequest]] = []
@@ -939,6 +950,7 @@ def _agy_transcript_usage(
                 break
         return chosen
 
+    starts = dict(turn_starts)
     by_model: dict[str, ModelUsage] = {}
     calls = in_total = out_total = cr_total = 0
     model_counts: Counter[str] = Counter()
@@ -946,14 +958,16 @@ def _agy_transcript_usage(
         for rec in _jsonl_records(transcript_path):
             kind = rec.get("type")
             step_idx = _int(rec.get("step_index"))
-            if kind == "USER_INPUT" and step_idx is not None:
-                ts = _ms(rec.get("created_at"))
-                if ts:
-                    for idx, req in turn_starts:
-                        if idx == step_idx and not req.timestamp_ms:
-                            req.timestamp_ms = ts
-                            break
-            elif kind == "PLANNER_RESPONSE":
+            ts = _ms(rec.get("created_at"))
+            if ts and step_idx is not None:
+                if step_idx in starts:
+                    starts[step_idx].timestamp_ms = ts
+                elif step_idx in parts:
+                    parts[step_idx].timestamp_ms = ts
+                    turn = _turn_for(step_idx)
+                    if turn is not None and turn.timestamp_ms:
+                        turn.total_elapsed_ms = max(turn.total_elapsed_ms or 0, ts - turn.timestamp_ms)
+            if kind == "PLANNER_RESPONSE":
                 in_tok = _int(rec.get("input_tokens"))
                 out_tok = _int(rec.get("output_tokens"))
                 cr_tok = _int(rec.get("cache_read_tokens"))
@@ -1005,30 +1019,45 @@ def parse_agy(
 ) -> ChatSession | None:
     requests: list[ChatRequest] = []
     current: ChatRequest | None = None
+    parts: dict[int, ResponsePart] = {}
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
-        rows = db.execute("SELECT idx, step_type, step_payload FROM steps ORDER BY idx")
+        # 14 is a prompt, 15 a model reply, 101 a system message. The rest is tool output.
+        rows = db.execute(
+            "SELECT idx, step_type, step_payload FROM steps WHERE step_type IN (14, 15, 101) ORDER BY idx")
         for idx, step_type, payload in rows:
-            strings = dict(_protobuf_strings(payload or b""))
+            payload = payload or b""
             if step_type == 14:
-                text = strings.get("19.2") or strings.get("19.3.1") or ""
+                text = _protobuf_text(payload, 19, 2) or _protobuf_text(payload, 19, 3, 1)
                 if text:
                     current = ChatRequest(request_id=str(idx), user_text=text)
                     requests.append(current)
             elif current and step_type == 15:
-                thinking = strings.get("20.3", "")
+                thinking = _protobuf_text(payload, 20, 3)
                 if thinking:
                     current.response_parts.append(ResponsePart("thinking", text=thinking))
+                text = _protobuf_text(payload, 20, 1)
+                if text.strip():
+                    parts[idx] = ResponsePart("text", text=text)
+                    current.response_parts.append(parts[idx])
             elif current and step_type == 101:
-                text = strings.get("114.1") or strings.get("114.2.2") or ""
-                if text:
-                    current.response_parts.append(ResponsePart("text", text=text))
+                # Messages from other agents and finished tasks are kept as notifications;
+                # what a hook injects is neither side of the conversation.
+                kind = _protobuf_text(payload, 114, 3)
+                text = _protobuf_text(payload, 114, 1)
+                if text and not kind.startswith("hook"):
+                    status = "message" if kind == "agent_message" else "finished"
+                    title = _protobuf_text(payload, 114, 2, 1) or "System message"
+                    current = ChatRequest(request_id=str(idx), is_notification=True, user_text=(
+                        f"<task-notification>\n<status>{status}</status>\n<summary>{title}</summary>\n"
+                        f"<result>{text}</result>\n</task-notification>"))
+                    requests.append(current)
     if not requests:
         return None
     if transcript_path is None:
         transcript_path = (
             path.parent.parent / "brain" / path.stem / ".system_generated" / "logs" / "transcript.jsonl"
         )
-    usage_summary, transcript_model = _agy_transcript_usage(transcript_path, requests)
+    usage_summary, transcript_model = _agy_transcript_usage(transcript_path, requests, parts)
     workspace_uris = summary.get("workspace_uris", "")
     try:
         uris = json.loads(workspace_uris)
@@ -1036,9 +1065,9 @@ def parse_agy(
     except json.JSONDecodeError:
         workspace_uri = workspace_uris
     workspace = Path(str(workspace_uri).removeprefix("file://")).name or "Unknown"
-    created = _ms(summary.get("last_user_input_time") or summary.get("last_modified_time"))
-    if not created:
-        created = next((r.timestamp_ms for r in requests if r.timestamp_ms), 0)
+    # The summary only has times of later activity.
+    created = next((r.timestamp_ms for r in requests if r.timestamp_ms), 0) or _ms(
+        summary.get("last_user_input_time") or summary.get("last_modified_time"))
     title = summary.get("title") or _title(requests, path.stem)
     model_id = str(summary.get("agent_name") or "") or transcript_model
     return ChatSession(path.stem, title, created, model_id, requests,
@@ -1185,7 +1214,7 @@ def _opencode_message(
         for part in parts:
             kind = part.get("type")
             if kind == "text" and part.get("text"):
-                current.response_parts.append(ResponsePart("text", text=part["text"]))
+                current.response_parts.append(ResponsePart("text", text=part["text"], timestamp_ms=created or 0))
             elif kind == "reasoning" and part.get("text"):
                 current.response_parts.append(ResponsePart("thinking", text=part["text"]))
             elif kind == "tool":
@@ -1996,7 +2025,7 @@ def parse_copilot_cli(
                 current.response_parts.append(ResponsePart("thinking", text=reasoning))
             text = str(data.get("content") or "")
             if text:
-                current.response_parts.append(ResponsePart("text", text=text))
+                current.response_parts.append(ResponsePart("text", text=text, timestamp_ms=stamp or 0))
             # Only when the sqlite index carried nothing for this turn.
             if (session_id, turn_index) not in usage:
                 tokens = _int(data.get("outputTokens"))

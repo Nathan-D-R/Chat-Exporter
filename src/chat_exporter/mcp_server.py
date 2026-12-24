@@ -122,6 +122,8 @@ def search_chat_history(
     Live sessions that are new or have changed since the last sync are read as
     well and replace their archived copies, so recent chats need no special
     arguments.
+    is_current_session marks the Claude Code chat this server was started from,
+    which is usually the one asking. Other apps do not say which chat that is.
     Every result carries host and origin ("live" or "archive"); the response's
     "archive" entry reports status (ok, disabled, unavailable, no_index or
     error) and a note when it fell back. Set host to one machine's name to
@@ -179,13 +181,22 @@ def read_chat_session(
     session: what was asked, how it ended, files edited, failed commands,
     helper agents with their models, and cost. It says so where the app did not
     record something, and it takes no turn range, query or page. "outline": one line per turn with its number,
-    time, the start of the prompt and of the final reply, and tool and subagent
-    counts; use it to find the turn you want. "condensed" (default): user prompts and
+    time, the start of the prompt and of the final reply, and counts of assistant
+    updates, tools and subagents; use it to find the turn you want. "condensed" (default): user prompts and
     assistant prose plus one line per subagent or background-task result.
     "standard": adds one line per tool call (name, short argument preview,
     ok or error). "full": tool calls with output (bounded by max_tool_output),
-    metrics and file lists. Assistant paragraphs repeated from earlier in the
-    session show as "[repeated from turn N]" in condensed and standard.
+    metrics, file lists, and long background-task results, which the other levels
+    cut to one line (same bound). Assistant paragraphs repeated from earlier in the
+    session show as "[repeated from turn N]" in condensed and standard. Each
+    assistant update there starts with its time, where the app recorded one. A
+    subagent marked started was launched in the background; its result comes as a
+    background task line.
+
+    Condensed and standard fit each turn's replies into max_assistant_chars, and
+    say how many characters were left out where. shortened_turns lists the turns
+    on this page where that happened: read those with start_turn/end_turn and a
+    larger max_assistant_chars (0 for no limit).
 
     The older condensed flag still works when detail is not given:
     condensed=True means "condensed", condensed=False means "full".

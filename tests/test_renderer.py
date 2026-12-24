@@ -62,7 +62,7 @@ class RendererTests(unittest.TestCase):
 
         content = render_session(session, condensed=True, max_assistant_chars=40)
 
-        self.assertIn("[assistant response condensed]", content)
+        self.assertIn("characters left out", content)
         self.assertLessEqual(
             len(content.split("**Assistant**\n\n", 1)[1].split("\n\n", 1)[0]),
             40,

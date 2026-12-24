@@ -256,13 +256,17 @@ def _add_session(
          for a in session_actions(session)])
 
 
+# Raised when reading agy or opencode changes, so that their copies are read again.
+_BULK_PARSER = 2
+
+
 def _bulk_signature(directory: Path) -> str:
     count = size = newest = 0
     for path in directory.rglob("*"):
         if path.is_file():
             st = path.stat()
             count, size, newest = count + 1, size + st.st_size, max(newest, st.st_mtime_ns)
-    return f"v{INDEX_VERSION}:{count}:{size}:{newest}"
+    return f"v{INDEX_VERSION}.{_BULK_PARSER}:{count}:{size}:{newest}"
 
 
 def build_index(
@@ -341,12 +345,15 @@ def build_index(
 
 
 def unread_sources(root: Path) -> list[str]:
-    """The "<host>/<source>" stores of which something could not be read last time."""
+    """The "<host>/<source>" stores to look at again: something could not be read last
+    time, or it was read by an older parser."""
     if not index_path(root).is_file():  # connecting would create it
         return []
     try:
         with closing(sqlite3.connect(index_path(root), timeout=10)) as db:
-            return json.loads(_meta(db, "unread") or "[]")
+            outdated = db.execute("SELECT host || '/' || source FROM files WHERE relpath = '*' AND sig NOT LIKE ?",
+                                  (f"v{INDEX_VERSION}.{_BULK_PARSER}:%",))
+            return sorted({*json.loads(_meta(db, "unread") or "[]"), *(key for key, in outdated)})
     except (sqlite3.Error, ValueError):
         return []
 
