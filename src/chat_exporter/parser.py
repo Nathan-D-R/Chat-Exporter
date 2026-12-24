@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .io_util import open_shared_read
-from .prompts import title_from_prompts
+from .prompts import human_text, is_subagent_prompt, title_from_prompts
 
 NANO_AIU_PER_CREDIT = 1_000_000_000
 USD_PER_AI_CREDIT = 0.01
@@ -292,6 +292,13 @@ class ChatSession:
     usage: UsageSummary | None = None
     # Spawned by another agent session rather than started by a person.
     is_subagent: bool = False
+
+    def __post_init__(self) -> None:
+        # Providers add their own markers; the opening prompt tells for any of them.
+        if not self.is_subagent:
+            opening = next((r.user_text for r in self.requests
+                            if not r.is_notification and human_text(r.user_text)), "")
+            self.is_subagent = is_subagent_prompt(opening)
 
     @property
     def cost_usd(self) -> float | None:

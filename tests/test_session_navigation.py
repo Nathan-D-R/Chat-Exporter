@@ -17,7 +17,7 @@ from chat_exporter.parser import (
     ChatRequest, ChatSession, ResponsePart, SubagentCall, ToolCall, parse_session,
 )
 from chat_exporter.prompts import display_prompt, prompt_snippet, short_title, title_from_prompts
-from chat_exporter.providers import DiscoveredSession, discover_opencode, parse_codex
+from chat_exporter.providers import DiscoveredSession, discover_opencode, parse_claude, parse_codex
 from chat_exporter.renderer import _MIN_PROSE_CHARS, _prose_limits, render_session
 from test_archive import make_claude, make_codex
 from test_archive_sync import WINDOW, SyncWorkspace
@@ -111,6 +111,12 @@ class SubagentDetectionTests(unittest.TestCase):
                 session = parse_codex(_codex_file(tmp, "a", [meta], PREAMBLE, prompt))
                 self.assertIs(session.is_subagent, expected, (meta, prompt))
 
+    def test_the_opening_prompt_is_recognized_for_any_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for prompt, expected in (("You are a subagent spawned by another session.\nGo.", True), ("Go.", False)):
+                path = make_claude(Path(tmp), "p", "s", prompt, "ok")
+                self.assertIs(parse_claude(path, {}).is_subagent, expected)
+
     def test_a_forked_subagent_keeps_its_own_identity(self):
         child = {"id": "child", "cwd": "/work/one", "source": {"subagent": {"thread_spawn": {}}}}
         parent = {"id": "parent", "cwd": "/work/two", "source": "cli"}
@@ -176,6 +182,32 @@ class SubagentFilterTests(SyncWorkspace):
         new, _ = self.search(include_subagents=True)
         self.assertEqual([(h["title"], h["is_subagent"]) for h in new["results"]], [("quartz check", True)])
         self.assertEqual(archive_sync.sync_archive(cooldown=0).indexed, 0)
+
+
+    def test_a_version_change_alone_reindexes_and_resumes(self):
+        for n in range(3):
+            make_claude(self.claude, "p", f"s{n}", f"quartz {n}", "answer", days=n + 1)
+        archive_sync.sync_archive()
+        with closing(sqlite3.connect(self.default_root / "index.sqlite")) as db:
+            db.execute("UPDATE sessions SET title = 'old title'")
+            db.commit()
+        with mock.patch.object(archive_index, "INDEX_VERSION", "next"):
+            self.assertEqual(archive_sync.sync_archive(cooldown=0, budget=1e-9).indexed, 1)
+            self.assertTrue(archive_index.index_outdated(self.default_root))
+            self.assertEqual(archive_sync.sync_archive(cooldown=0).indexed, 2)
+            self.assertFalse(archive_index.index_outdated(self.default_root))
+        titles = {h["title"] for h in archive_index.search_index(self.default_root, [])["results"]}
+        self.assertEqual(titles, {"quartz 0", "quartz 1", "quartz 2"})
+
+    def test_excluding_thousands_of_sessions(self):
+        make_claude(self.claude, "p", "keep", "quartz", "answer")
+        make_claude(self.claude, "p", "drop", "quartz", "answer")
+        archive_sync.sync_archive()
+        skip = [("desk", "claude", f"x{n}") for n in range(5000)] + [("desk", "claude", "drop")]
+        for terms in ([], ["quartz"]):
+            found = archive_index.search_index(self.default_root, terms, exclude=skip, include_subagents=False)
+            self.assertEqual([h["session_id"] for h in found["results"]], ["keep"])
+            self.assertEqual((found["matching_sessions"], found["hidden_subagents"]), (1, 0))
 
 
 class ProseBudgetTests(unittest.TestCase):
@@ -286,6 +318,13 @@ class TurnSelectionTests(unittest.TestCase):
         self.assertIn("matching some words", spread["content"])
         self.assertIn('No turn matches "basalt"', _read(session, query="basalt")["content"])
         self.assertEqual(self.numbers(_read(session, query="quartz")), [2, 3])
+
+    def test_query_finds_background_task_results(self):
+        note = _turn(2, "<task-notification><status>completed</status><summary>Agent done</summary>"
+                        "<result>" + "filler " * 60 + "found zircon</result></task-notification>", "noted")
+        note.is_notification = True
+        session = _chat(_turn(1, "go", "started"), note, _turn(3, "bye", "bye"))
+        self.assertEqual(_read(session, query="zircon")["selected_turns"], [1])
 
     def test_repeat_pointers_only_name_shown_turns(self):
         same = "This paragraph is long enough to be replaced by a pointer when repeated."

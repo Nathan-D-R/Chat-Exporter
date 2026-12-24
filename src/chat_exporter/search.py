@@ -563,7 +563,9 @@ def _turn_text(group: list[ChatRequest], level: str) -> str:
     wrappers, replies and subagent reports, plus the tool calls when `level` shows them."""
     pieces: list[str] = []
     for request in group:
-        pieces += [display_prompt(request.user_text), request.assistant_text]
+        # A notification's own text, not its one-line form, which cuts a long result.
+        prompt = request.user_text if request.is_notification else display_prompt(request.user_text)
+        pieces += [prompt, request.assistant_text]
         for tool in request.tool_calls:
             if tool.subagent:
                 pieces += [tool.subagent.description, tool.subagent.prompt, tool.subagent.result]

@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from .discovery import find_workspace_storage_dirs, get_workspace_name, list_chat_session_files
 from .io_util import iter_jsonl
-from .prompts import human_text, is_subagent_prompt, title_from_prompts
+from .prompts import title_from_prompts
 from .parser import (
     NANO_AIU_PER_CREDIT,
     USD_PER_AI_CREDIT,
@@ -113,12 +113,6 @@ def _duration(value: Any) -> int | None:
 def _title(requests: list[ChatRequest], fallback: str) -> str:
     """First real human prompt; else the first slash command; else the fallback."""
     return title_from_prompts([r.user_text for r in requests if not r.is_notification]) or fallback
-
-
-def _opens_as_subagent(requests: list[ChatRequest]) -> bool:
-    """Whether the first prompt that is not all wrapper text is a spawned agent's."""
-    first = next((r.user_text for r in requests if human_text(r.user_text)), "")
-    return is_subagent_prompt(first)
 
 
 def discover_copilot(config_root: Path | None = None) -> Iterable[DiscoveredSession]:
@@ -807,10 +801,8 @@ def parse_codex(path: Path) -> ChatSession | None:
     session.git_branch = str(_dict(meta.get("git")).get("branch") or "")
     session.agent_version = str(meta.get("cli_version") or "")
     # `source` is a plain name for a person's session, {"subagent": ...} for a spawned one.
-    session.is_subagent = (
-        "subagent" in _dict(meta.get("source")) or meta.get("thread_source") == "subagent"
-        or _opens_as_subagent(requests)
-    )
+    if "subagent" in _dict(meta.get("source")) or meta.get("thread_source") == "subagent":
+        session.is_subagent = True
     return session
 
 
@@ -1229,7 +1221,8 @@ def _opencode_build_usage(
 def _opencode_session_meta(session: ChatSession, info: dict[str, Any], directory: str) -> None:
     session.cwd = str(directory or "")
     session.agent_version = str(info.get("version") or "")
-    session.is_subagent = bool(info.get("parentID") or info.get("parent_id")) or _opens_as_subagent(session.requests)
+    if info.get("parentID") or info.get("parent_id"):
+        session.is_subagent = True
     if not session.model_id:
         session.model_id = next((r.model_id for r in reversed(session.requests) if r.model_id), "")
 

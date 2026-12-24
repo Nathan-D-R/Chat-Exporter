@@ -72,7 +72,8 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("is_subagent", "INTEGER"),
 )
 # Raise this when parsing changes what the index stores (titles, session ids,
-# columns). An index built by an older version is then read again from raw/.
+# columns). It is part of every file's signature, so an index built by an older
+# version is read again from raw/, and an interrupted run resumes where it stopped.
 INDEX_VERSION = "2"
 _TOOL_TEXT_LIMIT = 2_000
 _PROSE_COLUMNS = "{title workspace body}"
@@ -216,7 +217,7 @@ def _bulk_signature(directory: Path) -> str:
         if path.is_file():
             st = path.stat()
             count, size, newest = count + 1, size + st.st_size, max(newest, st.st_mtime_ns)
-    return f"{count}:{size}:{newest}"
+    return f"v{INDEX_VERSION}:{count}:{size}:{newest}"
 
 
 def build_index(
@@ -336,7 +337,7 @@ def _index_source(
                 members = [m for m, _ in unit.files]
                 stats_ = [m.stat() for m in members]
                 newest = max(x.st_mtime_ns for x in stats_)
-                sig = f"{len(members)}:{sum(x.st_size for x in stats_)}:{newest}"
+                sig = f"v{INDEX_VERSION}:{len(members)}:{sum(x.st_size for x in stats_)}:{newest}"
             except Exception as exc:
                 report["errors"].append(f"{host}/{source}/{relpath}: {exc}")
                 continue
@@ -418,10 +419,15 @@ def search_index(
     if until_ms is not None:
         where.append("s.created_ms <= ?")
         args.append(until_ms)
-    for key in exclude:
-        where.append("NOT (s.host = ? AND s.provider = ? AND s.session_id = ?)")
-        args += key
+    skip = list(exclude)
+    if skip:
+        where.append("NOT EXISTS (SELECT 1 FROM temp.skipped k WHERE k.host = s.host"
+                     " AND k.provider = s.provider AND k.session_id = s.session_id)")
     with closing(_connect(root, create=False)) as db:
+        if skip:  # a table, because one condition per session would hit SQLite's expression limit
+            db.execute("CREATE TEMP TABLE skipped (host TEXT, provider TEXT, session_id TEXT,"
+                       " PRIMARY KEY (host, provider, session_id))")
+            db.executemany("INSERT OR IGNORE INTO skipped VALUES (?,?,?)", skip)
         flagged = any(row[1] == "is_subagent" for row in db.execute("PRAGMA table_info(sessions)"))
         everything = " AND ".join(where)
         if flagged and not include_subagents:
