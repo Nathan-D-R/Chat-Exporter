@@ -41,7 +41,7 @@ from .archive import (
     write_sync_state,
 )
 from . import archive as _archive
-from .archive_index import build_index
+from .archive_index import build_index, index_outdated
 
 COOLDOWN_ENV = "CHAT_EXPORTER_SYNC_COOLDOWN"
 BUDGET_ENV = "CHAT_EXPORTER_SYNC_BUDGET"
@@ -231,9 +231,10 @@ def _sync_locked(
         if changed:
             touched.append(provider)
 
-    pending = bool(state.get("index_pending", True)) or not index_exists
+    # An index an older version built is read again in full, other hosts' sessions included.
+    everything = not index_exists or index_outdated(root)
+    pending = bool(state.get("index_pending", True)) or everything
     if touched or pending:
-        everything = not index_exists
         sources = None if pending else touched
         say("indexing")
         report = build_index(

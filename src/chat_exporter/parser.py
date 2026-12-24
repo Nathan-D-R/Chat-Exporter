@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .io_util import open_shared_read
+from .prompts import title_from_prompts
 
 NANO_AIU_PER_CREDIT = 1_000_000_000
 USD_PER_AI_CREDIT = 0.01
@@ -289,6 +290,8 @@ class ChatSession:
     cwd: str = ""
     git_branch: str = ""
     usage: UsageSummary | None = None
+    # Spawned by another agent session rather than started by a person.
+    is_subagent: bool = False
 
     @property
     def cost_usd(self) -> float | None:
@@ -822,14 +825,10 @@ def parse_session(path: Path) -> ChatSession | None:
     )
 
 
-def _derive_title(raw_requests: list[dict[str, Any]], max_len: int = 60) -> str:
+def _derive_title(raw_requests: list[dict[str, Any]]) -> str:
     """Derive a title from the first user message when no customTitle exists."""
-    for r in raw_requests:
-        if not isinstance(r, dict) or r.get("isSystemInitiated"):
-            continue
-        text = _as_dict(r.get("message")).get("text", "").strip()
-        if text:
-            # Strip markdown and take first line
-            first_line = text.splitlines()[0].strip().lstrip("#").strip()
-            return first_line[:max_len] + ("..." if len(first_line) > max_len else "")
-    return "Untitled Session"
+    texts = [
+        _as_dict(r.get("message")).get("text") or "" for r in raw_requests
+        if isinstance(r, dict) and not r.get("isSystemInitiated")
+    ]
+    return title_from_prompts(texts) or "Untitled Session"

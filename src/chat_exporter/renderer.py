@@ -7,11 +7,12 @@ from __future__ import annotations
 import html
 import json
 import re
+from collections.abc import Collection
 from dataclasses import asdict
 from pathlib import Path
 
 from .parser import ChatRequest, ChatSession, ResponsePart, ToolCall
-from .prompts import display_prompt
+from .prompts import display_prompt, prompt_snippet
 
 
 # ---------------------------------------------------------------------------
@@ -475,12 +476,17 @@ def _render_request(
 
 
 # ---------------------------------------------------------------------------
-# Condensed and standard detail levels
+# Outline, condensed and standard detail levels
 # ---------------------------------------------------------------------------
 
-DETAIL_LEVELS = ("condensed", "standard", "full")
+DETAIL_LEVELS = ("outline", "condensed", "standard", "full")
 MIN_REPEAT_CHARS = 40
-_SUBAGENT_TOOLS = {"agent", "task"}
+_SUBAGENT_TOOLS = {"agent", "task", "subagent", "spawn_agent"}
+# Snippet lengths in an outline line; 50 turns fit well inside a default page.
+_OUTLINE_PROMPT_CHARS = 110
+_OUTLINE_REPLY_CHARS = 150
+# A reply cut below this says nothing, so it is left out instead.
+_MIN_PROSE_CHARS = 100
 
 
 def _clip(text: str, limit: int) -> str:
@@ -530,7 +536,7 @@ def _subagent_line(tool: ToolCall) -> str:
     sub = tool.subagent
     description = (
         (sub.description if sub else "")
-        or _arg_value(tool, "description", "name", "agent_type", "subagent_type")
+        or _arg_value(tool, "description", "task_name", "name", "agent_type", "subagent_type")
         or tool.summary
         or tool.label
     )
@@ -547,7 +553,7 @@ def _tool_line(tool: ToolCall) -> str:
     return f"{line} [{_tool_state(tool)}]"
 
 
-def _group_turns(requests: list[ChatRequest]) -> list[list[ChatRequest]]:
+def group_turns(requests: list[ChatRequest]) -> list[list[ChatRequest]]:
     """Group requests into turns; a notification joins the turn before it."""
     groups: list[list[ChatRequest]] = []
     for req in requests:
@@ -566,14 +572,105 @@ def _error_line(req: ChatRequest) -> str:
     return f"> **{label}:** {detail}"
 
 
+def _share_out(lengths: list[int], budget: int) -> list[int]:
+    """Split `budget` over pieces of text: a piece shorter than an even share takes
+    only its length, and what it leaves goes to the longer ones. When there is not
+    enough to show a readable part of each, the earliest get nothing instead."""
+    needs = [min(length, _MIN_PROSE_CHARS) for length in lengths]
+    needed, first = sum(needs), 0
+    while needed > budget:
+        needed -= needs[first]
+        first += 1
+    grants, left = [0] * len(lengths), budget
+    kept = sorted(range(first, len(lengths)), key=lambda i: lengths[i])
+    for position, index in enumerate(kept):
+        grants[index] = min(lengths[index], left // (len(kept) - position))
+        left -= grants[index]
+    return grants
+
+
+def _prose_limits(lengths: list[int], budget: int) -> list[int]:
+    """How much of each assistant text in a turn to show within `budget`. The final
+    substantive reply comes first: it is cut only when it exceeds the budget by
+    itself, and then narration before it may use at most a quarter."""
+    if sum(lengths) <= budget:
+        return lengths
+    final = next((i for i in range(len(lengths) - 1, -1, -1) if lengths[i] >= _MIN_PROSE_CHARS),
+                 len(lengths) - 1)
+    others = lengths[:final] + lengths[final + 1:]
+    spare = budget - lengths[final] if lengths[final] <= budget else budget // 4
+    limits = _share_out(others, spare)
+    limits.insert(final, min(lengths[final], budget - sum(limits)))
+    return limits
+
+
+def _bound_prose(
+    segments: list[tuple[str, str, list[tuple[str, str]]]], budget: int
+) -> list[tuple[str, str, list[tuple[str, str]]]]:
+    """Fit a turn's prose segments into `budget` characters; one line stands in
+    for the segments left out."""
+    limits = iter(_prose_limits([len(text) for kind, text, _ in segments if kind == "prose"], budget))
+    out: list[tuple[str, str, list[tuple[str, str]]]] = []
+    marker = -1
+    omitted = 0
+    for kind, text, new in segments:
+        if kind == "prose":
+            limit = next(limits)
+            if limit <= 0:
+                omitted += 1
+                if marker < 0:
+                    marker = len(out)
+                    out.append(("note", "", []))
+                continue
+            text = _bound_middle(text, limit)
+        out.append((kind, text, new))
+    if omitted:
+        out[marker] = ("note", f"[{omitted} other assistant message{'s' * (omitted > 1)} omitted]", [])
+    return out
+
+
+def _outline_blocks(requests: list[ChatRequest], turns: Collection[int] | None) -> list[str]:
+    """One line per turn: number, time, prompt, final reply, tool and subagent counts."""
+    blocks: list[str] = []
+    for number, group in enumerate(group_turns(requests), start=1):
+        if turns is not None and number not in turns:
+            continue
+        first = group[0]
+        when = first.timestamp.astimezone().strftime("%Y-%m-%d %H:%M") if first.timestamp_ms else "no time"
+        if first.is_notification:
+            prompt = _notification_line(first).removeprefix("- ")
+        else:
+            prompt = prompt_snippet(first.user_text)
+        replies = [
+            text for req in group for part in req.response_parts if part.kind == "text"
+            if (text := _condense_assistant_text(part.text, 0))
+        ]
+        reply = next((r for r in reversed(replies) if len(r) >= _MIN_PROSE_CHARS),
+                     replies[-1] if replies else "(no reply)")
+        calls = [tool for req in group for tool in req.tool_calls]
+        subagents = sum(_is_subagent(tool) for tool in calls)
+        fields = [
+            f"{number}. {when}", f"User: {_clip(prompt, _OUTLINE_PROMPT_CHARS)}",
+            f"Assistant: {_clip(reply, _OUTLINE_REPLY_CHARS)}",
+            f"tools: {len(calls) - subagents}, subagents: {subagents}",
+        ]
+        if group[-1].error_code or group[-1].is_incomplete:
+            fields.append("interrupted" if group[-1].error_code == "canceled" else "error")
+        blocks.append(" | ".join(fields))
+    return blocks
+
+
 def _summary_blocks(
-    requests: list[ChatRequest], detail: str, max_assistant_chars: int
+    requests: list[ChatRequest], detail: str, max_assistant_chars: int,
+    turns: Collection[int] | None = None,
 ) -> list[str]:
     """One Markdown block per turn for the condensed and standard levels."""
     seen: dict[str, int] = {}
     blocks: list[str] = []
-    for number, group in enumerate(_group_turns(requests), start=1):
-        # (kind, text, new): kind is prose, line or error; for prose, `new`
+    for number, group in enumerate(group_turns(requests), start=1):
+        if turns is not None and number not in turns:
+            continue
+        # (kind, text, new): kind is prose, line, note or error; for prose, `new`
         # lists (key, paragraph) pairs that are first copies.
         segments: list[tuple[str, str, list[tuple[str, str]]]] = []
         for req in group:
@@ -602,13 +699,8 @@ def _summary_blocks(
                 segments.append(("error", _error_line(req), []))
 
         # The prose limit applies per turn, as in the old condensed view.
-        prose_count = sum(k == "prose" for k, _, _ in segments)
-        if max_assistant_chars > 0 and sum(len(t) for k, t, _ in segments if k == "prose") > max_assistant_chars:
-            share = max(1, max_assistant_chars // max(1, prose_count))
-            segments = [
-                (k, _bound_middle(t, share), n) if k == "prose" else (k, t, n)
-                for k, t, n in segments
-            ]
+        if max_assistant_chars > 0:
+            segments = _bound_prose(segments, max_assistant_chars)
         # Only a paragraph that is shown whole can be pointed to later.
         for kind, text, new in segments:
             if kind == "prose":
@@ -737,8 +829,12 @@ def render_session_parts(
     max_assistant_chars: int = DEFAULT_MAX_ASSISTANT_CHARS,
     detail: str | None = None,
     group_notifications: bool = False,
+    turns: Collection[int] | None = None,
 ) -> tuple[str, list[str], str]:
     """Render a session as (header, one block per turn, footer).
+
+    `turns` limits the blocks to those turn numbers, which keep their place in
+    the whole session; the footer, which covers the whole session, is then left out.
 
     Joining the three with newlines gives the whole transcript; callers that
     page a long transcript cut between blocks so no turn is split.
@@ -753,8 +849,10 @@ def render_session_parts(
     if not user_reqs:
         return header, [], "_No messages in this session._"
 
+    if level == "outline":
+        return header, _outline_blocks(user_reqs, turns), ""
     if level != "full":
-        return header, _summary_blocks(user_reqs, level, max(0, max_assistant_chars)), ""
+        return header, _summary_blocks(user_reqs, level, max(0, max_assistant_chars), turns), ""
 
     def render(req: ChatRequest, index: int, turn_header: bool = True) -> str:
         return _render_request(
@@ -779,12 +877,14 @@ def render_session_parts(
                 render(req, number, turn_header=position == 0)
                 for position, req in enumerate(group)
             )
-            for number, group in enumerate(_group_turns(user_reqs), start=1)
+            for number, group in enumerate(group_turns(user_reqs), start=1)
+            if turns is None or number in turns
         ]
     else:
-        blocks = [render(req, idx) for idx, req in enumerate(user_reqs, start=1)]
+        blocks = [render(req, idx) for idx, req in enumerate(user_reqs, start=1)
+                  if turns is None or idx in turns]
     footer = ""
-    edited = session.edited_files if include_files else []
+    edited = session.edited_files if include_files and turns is None else []
     if edited:
         footer = "\n".join(
             ["---", "", f"## Files changed ({len(edited)})", ""]
@@ -810,7 +910,7 @@ def render_session(
 ) -> str:
     """Render a ChatSession as Markdown.
 
-    Detail levels: "condensed" keeps user prompts and assistant prose plus one
+    Detail levels: "outline" is one line per turn; "condensed" keeps user prompts and assistant prose plus one
     line per subagent or background-task result; "standard" adds one line per
     tool call; "full" renders tool calls with output, metrics and file lists.
     The legacy `condensed` flag maps True to "condensed" and False to "full".

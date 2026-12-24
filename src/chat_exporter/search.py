@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
-from itertools import zip_longest
+from itertools import chain, zip_longest
 from pathlib import Path
-from typing import Iterable, Literal
+from typing import Collection, Iterable, Literal
 
 from . import archive as _archive_module
 from .archive import (
@@ -18,16 +19,20 @@ from .archive import (
     StoreParser,
     archive_status,
     default_host,
+    iter_units,
     read_sync_state,
     resolve_archive,
 )
 from .archive_index import find_sessions, index_info, load_session, search_index
 from .archive_sync import SyncResult, sync_archive
-from .parser import ChatSession
+from .parser import ChatRequest, ChatSession
+from .prompts import display_prompt
 from .providers import PROVIDERS, DiscoveredSession, iter_discover
 from .renderer import (
     DEFAULT_MAX_ASSISTANT_CHARS,
     _collapse_blank_lines,
+    _is_subagent,
+    group_turns,
     render_session_parts,
     resolve_detail,
 )
@@ -54,6 +59,7 @@ class SearchHit:
     turns: int = 0
     host: str = ""
     origin: str = "live"
+    is_subagent: bool = False
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -175,6 +181,7 @@ def search_discovered(
     sort_by: Literal["relevance", "recent"] = "relevance",
     since_ms: int | None = None,
     until_ms: int | None = None,
+    include_subagents: bool = True,
 ) -> dict[str, object]:
     """Search already discovered sessions without touching the source stores."""
     terms = _terms(query)
@@ -187,7 +194,7 @@ def search_discovered(
     cutoff_ms = _recent_cutoff(recent_days)
     browse_recent = not terms
     results: list[tuple[int, int, SearchHit]] = []
-    scanned = errors = matching = 0
+    scanned = errors = matching = hidden = 0
 
     def result_key(row: tuple[int, int, SearchHit]) -> tuple:
         if browse_recent or sort_by == "recent":
@@ -215,8 +222,12 @@ def search_discovered(
             continue
         if until_ms is not None and session.created_ms > until_ms:
             continue
-        scanned += 1
+        skipped = session.is_subagent and not include_subagents
+        scanned += not skipped
         if browse_recent:
+            if skipped:
+                hidden += 1
+                continue
             hit = SearchHit(
                 provider=session.provider,
                 workspace=session.workspace,
@@ -228,6 +239,7 @@ def search_discovered(
                 score=0,
                 last_activity_at=_iso(session.last_activity_at),
                 turns=session.turn_count,
+                is_subagent=session.is_subagent,
             )
             matching += 1
             keep_result(0, session, hit)
@@ -240,6 +252,9 @@ def search_discovered(
             if not remaining:
                 break
         if remaining:
+            continue
+        if skipped:
+            hidden += 1
             continue
         score, _ = _score(session, sections, terms)
         label, text = _matching_context(sections, terms)
@@ -254,6 +269,7 @@ def search_discovered(
             score=score,
             last_activity_at=_iso(session.last_activity_at),
             turns=session.turn_count,
+            is_subagent=session.is_subagent,
         )
         matching += 1
         keep_result(score, session, hit)
@@ -261,6 +277,7 @@ def search_discovered(
         "results": [asdict(row[2]) for row in results[:bounded_limit]],
         "searched_sessions": scanned,
         "matching_sessions": matching,
+        "hidden_subagents": hidden,
         "source_errors": errors,
         "search_mode": "recent" if browse_recent else sort_by,
         "recent_days": recent_days,
@@ -320,6 +337,51 @@ def _live_providers(selected: Iterable[str], status: ArchiveStatus, complete: bo
     return chosen & set(BULK_PROVIDERS)
 
 
+# Slack for file systems that store modification times coarsely.
+_MTIME_SLACK_SECONDS = 2.0
+
+
+def _changed_since_sync(root: Path, local: str, providers: Iterable[str]) -> list[DiscoveredSession]:
+    """Live sessions of this machine that are new or have changed since the last sync,
+    parsed. Files are chosen by modification time, then compared with their archived
+    copy the way `_fresher_live_copy` does, so an idle store costs only a directory walk."""
+    last_sync = float(read_sync_state(root, local).get("last_sync", 0) or 0)
+    if not last_sync:
+        return []
+    found: list[DiscoveredSession] = []
+    for provider in providers:
+        for store in _archive_module.live_roots(provider):
+            parser = StoreParser(provider, store)
+            try:
+                units = list(iter_units(provider, store))
+            except OSError as exc:
+                found.append(DiscoveredSession(provider, "Unknown", store, None, str(exc)))
+                continue
+            for unit in units:
+                path, relpath = unit.primary
+                try:
+                    current = path.stat()
+                    if current.st_mtime < last_sync - _MTIME_SLACK_SECONDS:
+                        continue
+                    if _same_file(current, root / "raw" / local / provider / relpath):
+                        continue
+                    session = parser.parse(path)
+                except Exception as exc:  # unreadable or half-written: the archived copy will do
+                    found.append(DiscoveredSession(provider, "Unknown", path, None, str(exc)))
+                    continue
+                if session is not None:
+                    found.append(DiscoveredSession(provider, session.workspace, path, session))
+    return found
+
+
+def _same_file(live: os.stat_result, archived: Path) -> bool:
+    try:
+        copy = archived.stat()
+    except OSError:
+        return False
+    return (live.st_size, live.st_mtime_ns) == (copy.st_size, copy.st_mtime_ns)
+
+
 def search_history(
     query: str = "",
     *,
@@ -336,6 +398,7 @@ def search_history(
     sync: bool = True,
     since_ms: int | None = None,
     until_ms: int | None = None,
+    include_subagents: bool = False,
 ) -> dict[str, object]:
     """Search the archive, falling back to the live stores.
 
@@ -344,7 +407,10 @@ def search_history(
     archive_sync) and its index is searched. The live stores are scanned only
     when the archive is off, unavailable or failed, or still being built, plus
     the database-backed stores (agy, opencode) it cannot hold. `include_live`
-    True or False overrides that. Every hit carries `host` and `origin` ("live"
+    True or False overrides that. When the sync was skipped because the last one is
+    recent, live sessions written since then are read and take the place of their
+    archived copies. Sessions spawned by another agent are left out unless
+    `include_subagents`; `hidden_subagents` counts the matches that were. Every hit carries `host` and `origin` ("live"
     or "archive"); `archive` in the response says what happened to the archive."""
     selected = _validate_providers(providers)
     local = default_host()
@@ -355,24 +421,34 @@ def search_history(
         raise ValueError("sort_by must be 'relevance' or 'recent'")
     status, synced, complete = _prepare_archive(archive, include_archive, sync)
     live_set = _live_providers(selected, status, complete, include_live) if (host is None or host == local) else set()
-    if live_set:
+    fresh: list[DiscoveredSession] = []
+    if (status.ok and synced is not None and synced.status in ("cooldown", "busy")
+            and include_live is not False and (host is None or host == local)):
+        fresh = _changed_since_sync(status.root, local, [
+            p for p in INGEST_PROVIDERS if p in selected and p not in live_set])
+    fresh_keys = {(local, item.provider, item.session.session_id or item.path.stem)
+                  for item in fresh if item.session is not None}
+    if live_set or fresh:
         response = search_discovered(
-            iter_discover(live_set), query, workspace=workspace, limit=limit,
+            chain(fresh, iter_discover(live_set) if live_set else ()), query, workspace=workspace, limit=limit,
             include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
-            since_ms=since_ms, until_ms=until_ms,
+            since_ms=since_ms, until_ms=until_ms, include_subagents=include_subagents,
         )
     else:
-        response = {"results": [], "searched_sessions": 0, "matching_sessions": 0, "source_errors": 0,
+        response = {"results": [], "searched_sessions": 0, "matching_sessions": 0,
+                    "hidden_subagents": 0, "source_errors": 0,
                     "search_mode": sort_by if terms else "recent", "recent_days": recent_days}
     live_hits = [{**hit, "host": local, "origin": "live"} for hit in response["results"]]
     archived: list[dict[str, object]] = []
     archive_info: dict[str, object] = status.as_dict()
     if synced is not None:
         archive_info["sync"] = synced.as_dict()
+    if fresh_keys:
+        archive_info["newer_live_sessions"] = len(fresh_keys)
     try:
         archived = _archive_hits(status, terms, providers, selected, workspace, host, limit,
                                  include_tool_output, recent_days, since_ms, until_ms, sort_by,
-                                 local, live_hits, archive_info, response)
+                                 local, live_hits, archive_info, response, include_subagents, fresh_keys)
     except sqlite3.Error as exc:  # a locked or damaged index must not hide the live results
         archived = []
         archive_info.update(status="error", note=f"The archive index could not be read ({exc}); "
@@ -381,7 +457,7 @@ def search_history(
             response = search_discovered(
                 iter_discover(set(selected)), query, workspace=workspace, limit=limit,
                 include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
-                since_ms=since_ms, until_ms=until_ms,
+                since_ms=since_ms, until_ms=until_ms, include_subagents=include_subagents,
             )
             live_hits = [{**hit, "host": local, "origin": "live"} for hit in response["results"]]
     _explain(archive_info, synced, complete, status)
@@ -408,6 +484,7 @@ def _explain(info: dict[str, object], synced: SyncResult | None, complete: bool,
 def _archive_hits(
     status, terms, providers, selected, workspace, host, limit, include_tool_output, recent_days,
     since_ms, until_ms, sort_by, local, live_hits, archive_info, response,
+    include_subagents, fresh_keys,
 ) -> list[dict[str, object]]:
     archived: list[dict[str, object]] = []
     if status.ok:
@@ -418,6 +495,7 @@ def _archive_hits(
             status.root, terms, providers=selected if providers else None, workspace=workspace,
             host=host, limit=bounded * 2, include_tool_output=include_tool_output,
             since_ms=floor, until_ms=until_ms, sort_by="recent" if not terms else sort_by,
+            include_subagents=include_subagents, exclude=fresh_keys,
         )
         live_ids = {(h["provider"], h["session_id"]) for h in live_hits}
         for hit in found["results"]:
@@ -433,6 +511,7 @@ def _archive_hits(
                                     "was not searched there; rebuild with `archive index --with-tools`.")
         response["searched_sessions"] += found["searched_sessions"]
         response["matching_sessions"] += found["matching_sessions"]
+        response["hidden_subagents"] += found["hidden_subagents"]
     elif status.state != "disabled":
         archive_info["note"] = status.message
     return archived
@@ -449,7 +528,79 @@ def _session_metadata(session: ChatSession) -> dict[str, object]:
         "last_activity_at": _iso(session.last_activity_at),
         "models": dict(session.models_used),
         "edited_files": session.edited_files,
+        "is_subagent": session.is_subagent,
     }
+
+
+@dataclass(frozen=True)
+class TurnSelection:
+    """Which turns of a session to read: a range (1-indexed, inclusive) or the last
+    N, and within those only the turns that match `query`."""
+    last_turns: int | None = None
+    start_turn: int | None = None
+    end_turn: int | None = None
+    query: str = ""
+
+    def __post_init__(self) -> None:
+        for name in ("last_turns", "start_turn", "end_turn"):
+            value = getattr(self, name)
+            if value is not None and value < 1:
+                raise ValueError(f"{name} must be 1 or greater")
+        if self.last_turns is not None and (self.start_turn is not None or self.end_turn is not None):
+            raise ValueError("use either last_turns or start_turn/end_turn, not both")
+        if self.start_turn is not None and self.end_turn is not None and self.start_turn > self.end_turn:
+            raise ValueError("start_turn must not be after end_turn")
+        if self.query.strip() and not _terms(self.query):
+            raise ValueError("query must contain at least one searchable word")
+
+    @property
+    def active(self) -> bool:
+        return bool(self.last_turns or self.start_turn or self.end_turn or self.query.strip())
+
+
+def _turn_text(group: list[ChatRequest], level: str) -> str:
+    """The text of one turn a query is matched against: the prompt without injected
+    wrappers, replies and subagent reports, plus the tool calls when `level` shows them."""
+    pieces: list[str] = []
+    for request in group:
+        pieces += [display_prompt(request.user_text), request.assistant_text]
+        for tool in request.tool_calls:
+            if tool.subagent:
+                pieces += [tool.subagent.description, tool.subagent.prompt, tool.subagent.result]
+            if _is_subagent(tool):
+                pieces += [tool.summary, tool.arguments, tool.output]
+            if level in ("standard", "full"):
+                pieces += [tool.label, tool.command, tool.summary, tool.arguments]
+            if level == "full":
+                pieces.append(tool.output)
+    return "\n".join(piece for piece in pieces if piece).casefold()
+
+
+def _select_turns(session: ChatSession, selection: TurnSelection, level: str) -> tuple[list[int], int, str]:
+    """The chosen turn numbers, how many turns the session has, and a line that says
+    what was chosen."""
+    groups = group_turns(session.user_requests)
+    total = len(groups)
+    if selection.start_turn is not None and selection.start_turn > total:
+        raise ValueError(f"start_turn {selection.start_turn} is out of range; this session has {total} turn(s)")
+    first, last = selection.start_turn or 1, min(selection.end_turn or total, total)
+    if selection.last_turns is not None:
+        first = max(1, total - selection.last_turns + 1)
+    chosen = list(range(first, last + 1))
+    scope = f"turns {first}-{last} of {total}"
+    terms = _terms(selection.query)
+    if not terms:
+        return chosen, total, f"Showing {scope}."
+    texts = {number: _turn_text(groups[number - 1], level) for number in chosen}
+    matches = [n for n in chosen if all(term in texts[n] for term in terms)]
+    how = "matching"
+    if not matches and len(terms) > 1:
+        matches = [n for n in chosen if any(term in texts[n] for term in terms)]
+        how = "matching some words of (no turn has them all)"
+    quoted = f'"{" ".join(selection.query.split())}"'
+    if not matches:
+        return [], total, f"No turn matches {quoted} in {scope}."
+    return matches, total, f"Showing {len(matches)} turn(s) {how} {quoted} in {scope}."
 
 
 _NOTICE_RESERVE = 240
@@ -523,8 +674,15 @@ def _page_notice(before: int, after: int, page: int, from_end: bool) -> tuple[st
 def _render_read(
     session: ChatSession, *, include_tools: bool, max_tool_output: int, max_chars: int,
     max_assistant_chars: int, level: str, from_end: bool, page: int,
+    selection: TurnSelection = TurnSelection(),
 ) -> dict[str, object]:
     bounded_chars = _bounded(max_chars, DEFAULT_MAX_CHARS, MAX_CHARS)
+    turns: Collection[int] | None = None
+    extra: dict[str, object] = {}
+    if selection.active:
+        chosen, total_turns, summary = _select_turns(session, selection, level)
+        turns = set(chosen)
+        extra = {"selected_turns": chosen, "total_turns": total_turns}
     header, blocks, footer = render_session_parts(
         session,
         include_tools=include_tools,
@@ -535,7 +693,10 @@ def _render_read(
         max_assistant_chars=min(max(0, max_assistant_chars), MAX_ASSISTANT_CHARS),
         detail=level,
         group_notifications=True,
+        turns=turns,
     )
+    if selection.active:
+        header += f"\n_{summary}_\n"
     if footer and blocks:
         blocks[-1] = blocks[-1] + "\n" + footer
     elif footer:
@@ -572,6 +733,7 @@ def _render_read(
         "pages": total,
         "detail": level,
         "from_end": from_end,
+        **extra,
     }
 
 
@@ -582,14 +744,14 @@ def _fresher_live_copy(row: sqlite3.Row, root: Path, local: str) -> ChatSession 
     if row["host"] != local or source not in INGEST_PROVIDERS:
         return None
     try:
-        archived = (root / "raw" / row["host"] / source / row["relpath"]).stat()
+        copy = root / "raw" / row["host"] / source / row["relpath"]
+        copy.stat()
     except OSError:
         return None
     for store in _archive_module.live_roots(source):
         live = store / row["relpath"]
         try:
-            current = live.stat()
-            if (current.st_size, current.st_mtime_ns) == (archived.st_size, archived.st_mtime_ns):
+            if _same_file(live.stat(), copy):
                 return None
             session = StoreParser(source, store).parse(live)
         except Exception:  # unreadable or half-written: the archived copy will do
@@ -617,10 +779,14 @@ def read_session(
     include_archive: bool = True,
     include_live: bool | None = None,
     sync: bool = True,
+    last_turns: int | None = None,
+    start_turn: int | None = None,
+    end_turn: int | None = None,
+    query: str = "",
 ) -> dict[str, object]:
     """Find one session and render a bounded, readable transcript.
 
-    detail is "condensed" (default), "standard" or "full". The legacy
+    detail is "outline" (one line per turn), "condensed" (default), "standard" or "full". The legacy
     `condensed` flag applies only when detail is not given: True means
     "condensed", False means "full". When the transcript is longer than
     max_chars it is cut between turns: from_end=True keeps the last turns
@@ -630,6 +796,11 @@ def read_session(
     all of it (from_end=True shows the end of that turn on page 0). The result
     reports truncated, page and pages. Turn numbers mean the same at every
     detail level.
+
+    last_turns, or start_turn and end_turn (1-indexed, inclusive), limit the
+    transcript to those turns, and query to the turns within them that contain
+    all its words (or, when none does, any of them). Paging then applies to the
+    chosen turns, and the result adds selected_turns and total_turns.
 
     The archive is read first (after the sync described in `search_history`),
     then the live stores when the session is not there, the archive is off or
@@ -643,7 +814,9 @@ def read_session(
     if page < 0:
         raise ValueError("page must be zero or greater")
     level = resolve_detail(detail, condensed)
+    selection = TurnSelection(last_turns, start_turn, end_turn, query or "")
     options = dict(
+        selection=selection,
         include_tools=include_tools, max_tool_output=max_tool_output, max_chars=max_chars,
         max_assistant_chars=max_assistant_chars, level=level, from_end=from_end, page=page,
     )

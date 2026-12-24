@@ -10,9 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .archive import ARCHIVE_ENV
+from .archive_cli import add_turn_options
 from .providers import PROVIDERS, DiscoveredSession, discover
 from .renderer import (
     DEFAULT_MAX_TOOL_OUTPUT,
+    DETAIL_LEVELS,
     render_session,
     render_session_json,
     safe_filename,
@@ -242,6 +244,8 @@ def _run_search_cmd(argv: list[str]) -> int:
     parser.add_argument("--sort-by", "--sort", dest="sort_by",
                         choices=("relevance", "recent"), default="relevance")
     parser.add_argument("--include-tool-output", action="store_true")
+    parser.add_argument("--include-subagents", action="store_true",
+                        help="Include sessions spawned by another agent")
     parser.add_argument("--archive", metavar="PATH",
                         help=f"Archive root (default: ${ARCHIVE_ENV}, else the per-user data folder)")
     parser.add_argument("--no-archive", action="store_true",
@@ -262,6 +266,7 @@ def _run_search_cmd(argv: list[str]) -> int:
         archive=args.archive,
         include_archive=not args.no_archive,
         sync=not args.no_sync,
+        include_subagents=args.include_subagents,
     )
     if args.json:
         print(json.dumps(result, indent=2, default=str))
@@ -274,6 +279,8 @@ def _run_search_cmd(argv: list[str]) -> int:
         if hit["snippet"]:
             lines.append(f"    {hit['snippet']}")
     lines.append(f"{result['matching_sessions']} matching of {result['searched_sessions']} session(s) searched.")
+    if result["hidden_subagents"]:
+        lines.append(f"{result['hidden_subagents']} subagent session(s) also match; --include-subagents lists them.")
     note = result["archive"].get("note")
     if note:
         lines.append(str(note))
@@ -289,12 +296,13 @@ def _run_read_cmd(argv: list[str]) -> int:
     parser.add_argument("provider", choices=PROVIDERS)
     parser.add_argument("session_id")
     parser.add_argument("-w", "--workspace")
-    parser.add_argument("--detail", choices=("condensed", "standard", "full"), default="condensed")
+    parser.add_argument("--detail", choices=DETAIL_LEVELS, default="condensed")
     parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     parser.add_argument("--max-tool-output", type=int, default=DEFAULT_MAX_TOOL_OUTPUT)
     parser.add_argument("--page", type=int, default=0)
     parser.add_argument("--from-start", action="store_true",
                         help="Keep the first turns instead of the last")
+    add_turn_options(parser)
     parser.add_argument("--host", help="Read this host's archived copy")
     parser.add_argument("--archive", metavar="PATH",
                         help=f"Archive root (default: ${ARCHIVE_ENV}, else the per-user data folder)")
@@ -317,6 +325,10 @@ def _run_read_cmd(argv: list[str]) -> int:
         archive=args.archive,
         include_archive=not args.no_archive,
         sync=not args.no_sync,
+        last_turns=args.last_turns,
+        start_turn=args.start_turn,
+        end_turn=args.end_turn,
+        query=args.query,
     )
     if args.json:
         print(json.dumps(result, indent=2, default=str))

@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     reasoning_tokens INTEGER,
     ai_credits REAL,
     cost_usd REAL,
-    usage_json TEXT
+    usage_json TEXT,
+    is_subagent INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_key ON sessions (host, source, relpath, session_id);
 CREATE INDEX IF NOT EXISTS sessions_lookup ON sessions (provider, session_id);
@@ -57,7 +58,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(
     title, workspace, body, tools, tokenize = 'unicode61 remove_diacritics 2'
 );
 """
-_USAGE_COLUMNS: tuple[tuple[str, str], ...] = (
+_ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("model_id", "TEXT"),
     ("api_calls", "INTEGER"),
     ("input_tokens", "INTEGER"),
@@ -68,15 +69,19 @@ _USAGE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("ai_credits", "REAL"),
     ("cost_usd", "REAL"),
     ("usage_json", "TEXT"),
+    ("is_subagent", "INTEGER"),
 )
+# Raise this when parsing changes what the index stores (titles, session ids,
+# columns). An index built by an older version is then read again from raw/.
+INDEX_VERSION = "2"
 _TOOL_TEXT_LIMIT = 2_000
 _PROSE_COLUMNS = "{title workspace body}"
 
 
 def _migrate_sessions(db: sqlite3.Connection) -> None:
-    """Add usage columns to an index created before spend tracking existed."""
+    """Add the columns an index created by an older version does not have."""
     existing = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
-    for name, col_type in _USAGE_COLUMNS:
+    for name, col_type in _ADDED_COLUMNS:
         if name not in existing:
             db.execute(f"ALTER TABLE sessions ADD COLUMN {name} {col_type}")
 
@@ -104,6 +109,15 @@ def _meta(db: sqlite3.Connection, key: str) -> str | None:
 
 def _set_meta(db: sqlite3.Connection, key: str, value: str) -> None:
     db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+
+
+def index_outdated(root: Path) -> bool:
+    """Whether the index was last completed by a version that stored something else."""
+    try:
+        with closing(_connect(root, create=False)) as db:
+            return _meta(db, "index_version") != INDEX_VERSION
+    except sqlite3.Error:  # damaged: the search itself reports that and reads live
+        return False
 
 
 def _texts(session: ChatSession, with_tools: bool) -> tuple[str, str]:
@@ -184,9 +198,9 @@ def _add_session(
         "INSERT OR IGNORE INTO sessions (host, source, provider, workspace, session_id, title,"
         " created_ms, last_activity_ms, turns, relpath, model_id, api_calls, input_tokens,"
         " output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ai_credits,"
-        " cost_usd, usage_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " cost_usd, usage_json, is_subagent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (host, source, source, session.workspace, session_id, session.title, session.created_ms,
-         session.last_activity_ms, session.turn_count, relpath, *usage_vals),
+         session.last_activity_ms, session.turn_count, relpath, *usage_vals, int(session.is_subagent)),
     )
     if cursor.rowcount == 0:  # the same session twice in one file
         return
@@ -260,6 +274,8 @@ def build_index(
                     break
             if report["stopped"]:
                 break
+        if not (report["stopped"] or wanted_hosts or wanted_sources):
+            _set_meta(db, "index_version", INDEX_VERSION)
         _set_meta(db, "built_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
         db.commit()
     return report
@@ -272,8 +288,10 @@ def _index_source(
     source = src_dir.name
     known = {r[0]: r[1] for r in db.execute(
         "SELECT relpath, sig FROM files WHERE host = ? AND source = ?", (host, source))}
-    stale_usage = {r[0] for r in db.execute(
-        "SELECT DISTINCT relpath FROM sessions WHERE host = ? AND source = ? AND usage_json IS NULL",
+    # Rows an older version wrote lack the newer columns; read those files again.
+    stale = {r[0] for r in db.execute(
+        "SELECT DISTINCT relpath FROM sessions WHERE host = ? AND source = ?"
+        " AND (usage_json IS NULL OR is_subagent IS NULL)",
         (host, source),
     )}
     seen: set[str] = set()
@@ -292,7 +310,7 @@ def _index_source(
     if source in BULK_PROVIDERS:
         seen.add("*")
         sig = _bulk_signature(src_dir)
-        if known.get("*") == sig and not stale_usage:
+        if known.get("*") == sig and not stale:
             report["unchanged"] += 1
         else:
             try:
@@ -322,7 +340,7 @@ def _index_source(
             except Exception as exc:
                 report["errors"].append(f"{host}/{source}/{relpath}: {exc}")
                 continue
-            if known.get(relpath) == sig and relpath not in stale_usage:
+            if known.get(relpath) == sig and relpath not in stale:
                 report["unchanged"] += 1
             else:
                 pending.append((newest, relpath, sig, path))
@@ -377,8 +395,12 @@ def search_index(
     since_ms: int | None = None,
     until_ms: int | None = None,
     sort_by: str = "relevance",
+    include_subagents: bool = True,
+    exclude: Iterable[tuple[str, str, str]] = (),
 ) -> dict[str, object]:
-    """Search the index. Returns hit dicts plus how many sessions were searched and matched."""
+    """Search the index. Returns hit dicts plus how many sessions were searched and
+    matched, and how many matches `include_subagents=False` left out. `exclude` names
+    (host, provider, session_id) rows to skip because a newer copy is at hand."""
     where, args = ["1=1"], []
     chosen = list(providers or ())
     if chosen:
@@ -396,8 +418,15 @@ def search_index(
     if until_ms is not None:
         where.append("s.created_ms <= ?")
         args.append(until_ms)
-    clause = " AND ".join(where)
+    for key in exclude:
+        where.append("NOT (s.host = ? AND s.provider = ? AND s.session_id = ?)")
+        args += key
     with closing(_connect(root, create=False)) as db:
+        flagged = any(row[1] == "is_subagent" for row in db.execute("PRAGMA table_info(sessions)"))
+        everything = " AND ".join(where)
+        if flagged and not include_subagents:
+            where.append("COALESCE(s.is_subagent, 0) = 0")
+        clause = " AND ".join(where)
         searched = db.execute(f"SELECT COUNT(*) FROM sessions s WHERE {clause}", args).fetchone()[0]
         if terms:
             match = _match_expression(terms, include_tool_output)
@@ -410,9 +439,10 @@ def search_index(
             )
             try:
                 rows = db.execute(sql, [match, *args, limit]).fetchall()
-                matching = db.execute(
-                    "SELECT COUNT(*) FROM chat_fts JOIN sessions s ON s.id = chat_fts.rowid"
-                    f" WHERE chat_fts MATCH ? AND {clause}", [match, *args]).fetchone()[0]
+                count = ("SELECT COUNT(*) FROM chat_fts JOIN sessions s ON s.id = chat_fts.rowid"
+                         " WHERE chat_fts MATCH ? AND ")
+                matching = db.execute(count + clause, [match, *args]).fetchone()[0]
+                total = db.execute(count + everything, [match, *args]).fetchone()[0]
             except sqlite3.OperationalError as exc:
                 raise ValueError(f"could not run that query against the archive index: {exc}") from exc
         else:
@@ -420,6 +450,7 @@ def search_index(
                 f"SELECT s.*, 0 AS score, '' AS snip FROM sessions s WHERE {clause}"
                 " ORDER BY s.created_ms DESC LIMIT ?", [*args, limit]).fetchall()
             matching = searched
+            total = db.execute(f"SELECT COUNT(*) FROM sessions s WHERE {everything}", args).fetchone()[0]
     hits = [{
         "provider": r["provider"], "workspace": r["workspace"], "session_id": r["session_id"],
         "title": r["title"], "created_at": _iso(r["created_ms"]),
@@ -430,8 +461,10 @@ def search_index(
         "host": r["host"], "origin": "archive",
         "raw_path": f"{r['host']}/{r['source']}/{r['relpath']}",
         "created_ms": r["created_ms"],
+        "is_subagent": bool(flagged and r["is_subagent"]),
     } for r in rows]
-    return {"results": hits, "searched_sessions": searched, "matching_sessions": matching}
+    return {"results": hits, "searched_sessions": searched, "matching_sessions": matching,
+            "hidden_subagents": total - matching}
 
 
 def find_sessions(

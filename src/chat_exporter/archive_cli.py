@@ -28,7 +28,17 @@ from .archive import (
 from .archive_index import build_index, stats
 from .archive_sync import sync_archive
 from .providers import PROVIDERS
+from .renderer import DETAIL_LEVELS
 from .search import DEFAULT_LIMIT, DEFAULT_MAX_CHARS, read_session, search_history
+
+
+def add_turn_options(parser: argparse.ArgumentParser) -> None:
+    """Options that pick turns, shared by `read` and `archive read`."""
+    parser.add_argument("--last-turns", type=int, metavar="N", help="Read only the last N turns")
+    parser.add_argument("--start-turn", type=int, metavar="N", help="First turn to read (1-indexed)")
+    parser.add_argument("--end-turn", type=int, metavar="N", help="Last turn to read (inclusive)")
+    parser.add_argument("--query", default="", metavar="WORDS",
+                        help="Read only the turns that contain these words")
 
 
 def _read_options(p: argparse.ArgumentParser) -> None:
@@ -91,6 +101,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--until", metavar="YYYY-MM-DD", help="Sessions created on or before this date (UTC)")
     p.add_argument("--sort", choices=("relevance", "recent"), default="relevance")
     p.add_argument("--include-tool-output", action="store_true")
+    p.add_argument("--include-subagents", action="store_true",
+                   help="Include sessions spawned by another agent")
     p.add_argument("--with-live", action="store_true", help="Also scan this machine's live stores")
     _read_options(p)
 
@@ -99,11 +111,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("session_id")
     p.add_argument("--host")
     p.add_argument("-w", "--workspace")
-    p.add_argument("--detail", choices=("condensed", "standard", "full"), default="condensed")
+    p.add_argument("--detail", choices=DETAIL_LEVELS, default="condensed")
     p.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     p.add_argument("--max-tool-output", type=int, default=2_000)
     p.add_argument("--page", type=int, default=0)
     p.add_argument("--from-start", action="store_true", help="Keep the first turns instead of the last")
+    add_turn_options(p)
     _read_options(p)
 
     p = sub.add_parser("retain", parents=[common, host, roots],
@@ -258,6 +271,7 @@ def _run_search(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
         host=args.host, archive=args.archive, include_archive=not args.no_archive,
         include_live=True if args.with_live else None, sync=not args.no_sync,
         since_ms=_date_ms(parser, args.since, end=False), until_ms=_date_ms(parser, args.until, end=True),
+        include_subagents=args.include_subagents,
     )
     lines = []
     for hit in result["results"]:
@@ -267,6 +281,8 @@ def _run_search(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
         if hit["snippet"]:
             lines.append(f"    {hit['snippet']}")
     lines.append(f"{result['matching_sessions']} matching of {result['searched_sessions']} session(s) searched.")
+    if result["hidden_subagents"]:
+        lines.append(f"{result['hidden_subagents']} subagent session(s) also match; --include-subagents lists them.")
     note = result["archive"].get("note")
     if note:
         lines.append(note)
@@ -279,7 +295,8 @@ def _run_read(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         args.provider, args.session_id, workspace=args.workspace, max_chars=args.max_chars,
         max_tool_output=args.max_tool_output, detail=args.detail, from_end=not args.from_start,
         page=args.page, host=args.host, archive=args.archive, include_archive=not args.no_archive,
-        sync=not args.no_sync,
+        sync=not args.no_sync, last_turns=args.last_turns, start_turn=args.start_turn,
+        end_turn=args.end_turn, query=args.query,
     )
     if args.json:
         print(json.dumps(result, indent=2, default=str))

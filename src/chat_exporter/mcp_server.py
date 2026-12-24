@@ -23,18 +23,23 @@ mcp = FastMCP(
         "analyze_chat_usage to summarize token counts, AI credits, USD spend, "
         "and subagent usage across sessions. The tools never change the chat stores. "
         "They run against a local archive of the chat stores, which is kept up to date "
-        "automatically (a session from the last minute may not be in it yet; pass "
-        "include_archive=False to scan the live stores directly). Every result says its "
+        "automatically, and sessions written since its last update are read from the "
+        "live stores, so results are current with the default arguments. Every result says its "
         "host and origin (\"live\" or \"archive\"), and the response's \"archive\" "
         "entry says what happened to the archive: status ok, disabled, unavailable, "
         "no_index or error, with a note when the live stores were scanned instead. If "
         "it reports a problem, say so rather than treating a miss as proof that nothing was "
         "ever discussed. "
-        "Results are bounded. "
+        "Results are bounded. Sessions that another agent spawned are left out of "
+        "searches (hidden_subagents counts the matches among them); pass "
+        "include_subagents=True to see them. "
         "read_chat_session returns a condensed view by default (user prompts, "
         "assistant prose, one line per subagent or background-task result); "
         "detail=\"standard\" adds one line per tool call and detail=\"full\" "
-        "adds tool output and metrics. Long transcripts keep the LAST turns "
+        "adds tool output and metrics. For a long session, start with "
+        "detail=\"outline\" (one line per turn) or pass query to get only the turns "
+        "that mention something, then read those turns with start_turn and end_turn; "
+        "last_turns=N reads the last N. Long transcripts keep the LAST turns "
         "(from_end=True); read earlier parts with page=1, 2, ... To pick up an "
         "old session, search, then read it with the defaults. "
         "Filter by providers or workspace when the query is broad. To browse "
@@ -57,6 +62,7 @@ def search_chat_history(
     sort_by: Literal["relevance", "recent"] = "relevance",
     host: str | None = None,
     include_archive: bool = True,
+    include_subagents: bool = False,
 ) -> dict[str, Any]:
     """Search past local coding chats or browse recent sessions.
 
@@ -70,14 +76,22 @@ def search_chat_history(
     returned. Set sort_by="recent" to order matching results by recency instead
     of relevance.
 
+    Sessions spawned by another agent (is_subagent in a result) are left out by
+    default so they do not crowd out the ones a person started;
+    hidden_subagents says how many matches that dropped. Set
+    include_subagents=True to include them.
+
     The archive (on by default, synced automatically at most once a minute) is
     searched, and the live stores only when the archive is off, unavailable,
     failed or still being built, or for stores it cannot hold (agy, opencode).
+    Live sessions that are new or have changed since the last sync are read as
+    well and replace their archived copies, so recent chats need no special
+    arguments.
     Every result carries host and origin ("live" or "archive"); the response's
     "archive" entry reports status (ok, disabled, unavailable, no_index or
     error) and a note when it fell back. Set host to one machine's name to
-    restrict results to it, or include_archive=False to scan the live stores
-    only (this also finds a session from the last minute). Relevance results
+    restrict results to it, or include_archive=False to leave the archive out
+    altogether. Relevance results
     alternate between live and archive hits when both are searched.
     """
     return search_history(
@@ -90,6 +104,7 @@ def search_chat_history(
         sort_by=sort_by,
         host=host,
         include_archive=include_archive,
+        include_subagents=include_subagents,
     )
 
 
@@ -103,11 +118,15 @@ def read_chat_session(
     max_chars: int = DEFAULT_MAX_CHARS,
     condensed: bool | None = None,
     max_assistant_chars: int = 2_000,
-    detail: Literal["condensed", "standard", "full"] | None = None,
+    detail: Literal["outline", "condensed", "standard", "full"] | None = None,
     from_end: bool = True,
     page: int = 0,
     host: str | None = None,
     include_archive: bool = True,
+    last_turns: int | None = None,
+    start_turn: int | None = None,
+    end_turn: int | None = None,
+    query: str | None = None,
 ) -> dict[str, Any]:
     """Read one matching chat transcript after search_chat_history identifies it.
 
@@ -116,7 +135,9 @@ def read_chat_session(
     origin and host say where it came from. Set include_archive=False to read
     the live stores only.
 
-    detail picks how much to show. "condensed" (default): user prompts and
+    detail picks how much to show. "outline": one line per turn with its number,
+    time, the start of the prompt and of the final reply, and tool and subagent
+    counts; use it to find the turn you want. "condensed" (default): user prompts and
     assistant prose plus one line per subagent or background-task result.
     "standard": adds one line per tool call (name, short argument preview,
     ok or error). "full": tool calls with output (bounded by max_tool_output),
@@ -126,6 +147,14 @@ def read_chat_session(
     The older condensed flag still works when detail is not given:
     condensed=True means "condensed", condensed=False means "full".
     include_tools applies to "full" only.
+
+    To read part of a session, pass last_turns=N, or start_turn and/or end_turn
+    (1-indexed, inclusive). query keeps only the turns that contain all its
+    words (any of them, if no turn has them all) and can be combined with a
+    range. It looks at prompts, replies and subagent results, plus tool calls
+    with detail="standard" and tool output with detail="full". Turns keep their
+    original numbers; selected_turns lists them and total_turns counts the
+    whole session.
 
     When the transcript is longer than max_chars it is cut between turns.
     from_end=True (default) keeps the session header and the last turns, which
@@ -153,6 +182,10 @@ def read_chat_session(
         page=page,
         host=host,
         include_archive=include_archive,
+        last_turns=last_turns,
+        start_turn=start_turn,
+        end_turn=end_turn,
+        query=query or "",
     )
 
 

@@ -138,8 +138,8 @@ In addition to exporting files and managing the archive, `chat-exporter` provide
 three read-only CLI subcommands that wrap the same search, read, and usage
 analysis logic as the MCP server:
 
-- `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--limit`, `--sort-by relevance|recent`, `--include-tool-output`, `--no-archive`, `--json`).
-- `chat-exporter read <PROVIDER> <SESSION_ID>`: print a bounded transcript (`--detail condensed|standard|full`, `--max-chars`, `--page`, `--from-start`, `--host`, `--no-archive`, `--json`).
+- `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--limit`, `--sort-by relevance|recent`, `--include-tool-output`, `--include-subagents`, `--no-archive`, `--json`).
+- `chat-exporter read <PROVIDER> <SESSION_ID>`: print a bounded transcript (`--detail outline|condensed|standard|full`, `--last-turns`, `--start-turn`, `--end-turn`, `--query`, `--max-chars`, `--page`, `--from-start`, `--host`, `--no-archive`, `--json`).
 - `chat-exporter usage`: summarize API calls, tokens, AI credits, USD spend, and subagent usage (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--session-id`, `--group-by session|model|provider|subagent|day`, `--limit`, `--root NAME=PATH`, `--no-archive`, `--json`).
 
 ## Output
@@ -240,6 +240,9 @@ each search or read), so an export is not required before searching. The `search
 session IDs; pass a result to `read_chat_session` for a bounded transcript.
 `read_chat_session` takes a `detail` level:
 
+- `outline`: one line per turn with its number, time, the start of the prompt
+  and of the final reply, and how many tool calls and subagents it had. A
+  50-turn session fits in one call, so use it to find the turn you want.
 - `condensed` (default): user prompts, assistant prose, and one line per
   subagent or background-task result (status plus the first 200 characters of
   the result). No tool calls, tool output, or metrics.
@@ -252,7 +255,20 @@ The older `condensed` flag still works when `detail` is not given: true means
 `condensed`, false means `full`. In condensed and standard output, an assistant
 paragraph (40 characters or more) that already appeared earlier in the session
 shows as `[repeated from turn N]`. Each turn's assistant prose is bounded by
-`max_assistant_chars` (2,000 by default).
+`max_assistant_chars` (2,000 by default). The turn's final reply gets that space
+first; earlier messages share what is left, and a line says how many were omitted.
+
+Text a client injects into prompts is not shown as if someone had typed it: below
+`full`, an instructions or environment block becomes `[instructions preamble
+omitted]`. `full` keeps the raw text. Derived session titles skip these blocks,
+pasted-text markers and client commands such as `/clear`.
+
+To read part of a session, pass `last_turns`, or `start_turn` and `end_turn`
+(1-indexed, inclusive). `query` keeps only the turns that contain all its words
+(or any of them, when no turn has them all) and can be combined with a range. It
+looks at prompts, replies and subagent results, plus tool calls at `standard` and
+tool output at `full`. Turns keep their original numbers, `selected_turns` lists
+them, and paging applies to the chosen turns.
 
 A transcript longer than `max_chars` (20,000 by default, 50,000 at most) is
 cut between turns. By default (`from_end=true`) the session header and the
@@ -262,7 +278,12 @@ and so on. With `from_end=false` the first turns are kept and `page` moves
 forward. A single turn longer than a page is split at line boundaries across
 pages, each part marked, so `page` reaches all of it. Turn numbers are the same
 at every detail level (a background-task notification joins the turn before it). The result reports `truncated`, `page` and `pages`. Each
-`search_chat_history` result carries `last_activity_at` and `turns`.
+`search_chat_history` result carries `last_activity_at`, `turns` and `is_subagent`.
+
+Sessions that another agent spawned (marked as such by Codex or OpenCode, or
+recognized by their opening prompt) are left out of searches, so that they do not
+crowd out the ones a person started. `hidden_subagents` counts the matches that
+were left out, and `include_subagents=true` includes them.
 
 Both tools read the archive first; see [Archive](#archive) for how it is kept
 current. Each search result carries `host` and `origin` (`live` or `archive`),
@@ -282,7 +303,7 @@ stores are scanned in addition to the archive while it is incomplete (a first
 build that has not finished, a failed sync), and always for `agy` and `opencode`,
 which the archive cannot copy. Optional `host` restricts a search or a read to
 one machine (its live stores count as the local host), and `include_archive=false`
-scans the live stores only, which also finds a session from the last minute.
+leaves the archive out and scans the live stores only.
 A relevance search that covers both alternates between live and archive hits,
 because their scores are not comparable; `sort_by="recent"` merges them by date.
 `read_chat_session` reads the archive first, then the live stores (the result's
@@ -358,9 +379,10 @@ the archive is brought up to date:
 - New and grown sessions are copied in and indexed; unchanged ones are found by
   size and modification time and are neither hashed, copied nor parsed again.
 - A sync that finished less than the cooldown ago (60 seconds) is not repeated, so
-  a burst of calls syncs once. A session written inside that window can be missing
-  from archive results until the next sync; `include_archive=false` (or
-  `--no-archive`) scans the live stores directly.
+  a burst of calls syncs once. Inside that window a search reads the live sessions
+  whose files changed since the last sync and uses them in place of their archived
+  copies (`newer_live_sessions` in the `archive` entry counts them), so recent
+  sessions are found without any extra option.
 - One process syncs at a time (a lock file in the archive). A call that finds it
   taken reads the archive as it stands, and the manual write commands wait for it.
 - A sync stops after the time budget (5 seconds), newest sessions first, so the
@@ -380,8 +402,8 @@ the archive is brought up to date:
 
 For scale: on a synthetic set of 2,000 sessions of 60 turns (350 MB), the first sync
 took about 5.5 seconds, a sync with nothing changed 0.1 seconds, and one with ten
-changed sessions 0.2 seconds; a call inside the cooldown costs well under a
-millisecond. Real histories differ in size, which is what the budget is for.
+changed sessions 0.2 seconds. A search inside the cooldown lists the live stores to
+look for newer files, and parses only those. Real histories differ in size, which is what the budget is for.
 
 ### Commands
 
@@ -410,6 +432,9 @@ chat-exporter archive verify          # re-hash raw files against the manifest
 chat-exporter archive ingest [--dry-run] [--init]
 chat-exporter archive index [--rebuild] [--with-tools]
 ```
+
+An index built by an older version is read again from `raw/` by the next sync when
+an update changes what the index stores.
 
 Every `archive` command takes `--archive PATH` to use another folder.
 
