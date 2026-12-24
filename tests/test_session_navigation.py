@@ -169,11 +169,13 @@ class SubagentFilterTests(SyncWorkspace):
     def test_an_index_from_an_older_version_is_upgraded_by_the_next_sync(self):
         _codex_file(self.codex, "a", [{"id": "a", "source": {"subagent": "review"}}], "quartz check")
         archive_sync.sync_archive()
-        with closing(sqlite3.connect(self.default_root / "index.sqlite")) as db:
+        index = archive_index.index_path(self.default_root)
+        with closing(sqlite3.connect(index)) as db:
             db.execute("ALTER TABLE sessions DROP COLUMN is_subagent")
             db.execute("UPDATE sessions SET title = 'old title'")
             db.execute("DELETE FROM meta WHERE key = 'index_version'")
             db.commit()
+        index.rename(self.default_root / "index.sqlite")  # what versions with a single index called it
         old, _ = self.search(sync=False)  # still readable before the upgrade
         self.assertEqual([h["title"] for h in old["results"]], ["old title"])
         self.assertTrue(archive_index.index_outdated(self.default_root))
@@ -188,15 +190,20 @@ class SubagentFilterTests(SyncWorkspace):
         for n in range(3):
             make_claude(self.claude, "p", f"s{n}", f"quartz {n}", "answer", days=n + 1)
         archive_sync.sync_archive()
-        with closing(sqlite3.connect(self.default_root / "index.sqlite")) as db:
+        old_index = archive_index.index_path(self.default_root)
+        with closing(sqlite3.connect(old_index)) as db:
             db.execute("UPDATE sessions SET title = 'old title'")
             db.commit()
-        with mock.patch.object(archive_index, "INDEX_VERSION", "next"):
+        before = old_index.read_bytes()
+        with mock.patch.object(archive_index, "INDEX_VERSION", "99"):
             self.assertEqual(archive_sync.sync_archive(cooldown=0, budget=1e-9).indexed, 1)
             self.assertTrue(archive_index.index_outdated(self.default_root))
+            found = archive_index.search_index(self.default_root, [])  # the old index answers meanwhile
+            self.assertEqual([h["title"] for h in found["results"]], ["old title"] * 3)
             self.assertEqual(archive_sync.sync_archive(cooldown=0).indexed, 2)
             self.assertFalse(archive_index.index_outdated(self.default_root))
-        titles = {h["title"] for h in archive_index.search_index(self.default_root, [])["results"]}
+            titles = {h["title"] for h in archive_index.search_index(self.default_root, [])["results"]}
+        self.assertEqual(old_index.read_bytes(), before)  # and is left for the version that uses it
         self.assertEqual(titles, {"quartz 0", "quartz 1", "quartz 2"})
 
     def test_excluding_thousands_of_sessions(self):

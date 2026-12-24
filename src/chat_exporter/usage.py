@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
@@ -16,6 +17,7 @@ from .query import parse_bound
 from .search import (
     _bounded,
     _explain,
+    _fresh_sessions,
     _fresher_live_copy,
     _live_providers,
     _prepare_archive,
@@ -676,8 +678,9 @@ def analyze_usage(
         if synced is not None:
             archive_info["sync"] = synced.as_dict()
 
-        if live_set:
-            for item in iter_discover(live_set):
+        fresh = _fresh_sessions(status, synced, local, host, selected, live_set, include_live)
+        if live_set or fresh:
+            for item in chain(fresh, iter_discover(live_set) if live_set else ()):
                 if item.error:
                     source_errors += 1
                     continue

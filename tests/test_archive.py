@@ -280,7 +280,8 @@ class MergedSearchTests(Workspace):
         self.assertIn(("archive", "other", "dup1"), pairs)  # another host's copy is not a duplicate
         self.assertNotIn(("archive", "here", "dup1"), pairs)
         self.assertEqual(result["archive"]["status"], "ok")
-        self.assertEqual(result["archive"]["matching_sessions"], 4)
+        self.assertEqual(result["archive"]["matching_sessions"], 3)
+        self.assertEqual(result["matching_sessions"], 5)  # dup1 was read live, so its archived copy does not count
 
     def test_host_filter_and_opt_out(self):
         live = [_live_item("only-live", "Only live", "ledger")]
@@ -529,7 +530,7 @@ class HardeningTests(Workspace):
         make_claude(self.claude, "proj-a", "s1", "ledger", "a")
         self.ingest(providers=["claude"])
         archive_index.build_index(self.arch)
-        (self.arch / "index.sqlite").write_bytes(b"this is not a database" * 100)
+        archive_index.index_path(self.arch).write_bytes(b"this is not a database" * 100)
         with mock.patch.dict(os.environ, {archive.ARCHIVE_ENV: str(self.arch)}):
             with mock.patch.object(search, "iter_discover", return_value=[_live_item("l", "Live", "ledger")]):
                 result = search.search_history("ledger")

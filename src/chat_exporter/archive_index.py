@@ -16,16 +16,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
+from .actions import ActionFilter, describe, match_key, session_actions
 from .archive import (
     BULK_PROVIDERS,
     FORMAT_VERSION,
-    INDEX_NAME,
     StoreParser,
     iter_units,
     require_archive,
     resolve_root,
 )
-from .parser import ChatSession
+from .parser import Action, ChatSession
 from .providers import PROVIDERS
 from .query import Phrase
 
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     workspace TEXT, session_id TEXT NOT NULL, title TEXT,
     created_ms INTEGER, last_activity_ms INTEGER, turns INTEGER,
     relpath TEXT NOT NULL,
+    cwd TEXT,
     model_id TEXT,
     api_calls INTEGER,
     input_tokens INTEGER,
@@ -55,11 +56,17 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_key ON sessions (host, source, relpath, session_id);
 CREATE INDEX IF NOT EXISTS sessions_lookup ON sessions (provider, session_id);
+CREATE TABLE IF NOT EXISTS actions (
+    session INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, match TEXT NOT NULL,
+    state TEXT, turn INTEGER, exit_code INTEGER, helper TEXT, detail TEXT
+);
+CREATE INDEX IF NOT EXISTS actions_session ON actions (session, kind);
 CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(
     title, workspace, body, tools, tokenize = 'unicode61 remove_diacritics 2'
 );
 """
 _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("cwd", "TEXT"),
     ("model_id", "TEXT"),
     ("api_calls", "INTEGER"),
     ("input_tokens", "INTEGER"),
@@ -73,10 +80,14 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("is_subagent", "INTEGER"),
 )
 # Raise this when parsing changes what the index stores (titles, session ids,
-# columns). It is part of every file's signature, so an index built by an older
-# version is read again from raw/, and an interrupted run resumes where it stopped.
-INDEX_VERSION = "2"
+# columns). Each version keeps an index file of its own: the new one is built from raw/
+# next to the old one, which answers searches until the new one is complete, and two
+# versions that share an archive do not undo each other's work. An interrupted
+# build resumes where it stopped.
+INDEX_VERSION = "3"
 _TOOL_TEXT_LIMIT = 2_000
+# A private-use character counts as a word, so a phrase cannot run from one message into the next.
+_MESSAGE_BREAK = "\n\ue000\n"
 _PROSE_COLUMNS = "{title workspace body}"
 
 
@@ -89,13 +100,35 @@ def _migrate_sessions(db: sqlite3.Connection) -> None:
 
 
 def index_path(root: Path) -> Path:
-    return root / INDEX_NAME
+    return root / f"index-v{INDEX_VERSION}.sqlite"
+
+
+def _older_index(root: Path) -> Path | None:
+    """The newest index an earlier version left. Version 2 and before used one name."""
+    def number(path: Path) -> int:
+        digits = path.stem.removeprefix("index-v")
+        return int(digits) if digits.isdigit() else 0
+
+    current = number(index_path(root))
+    older = [p for p in root.glob("index-v*.sqlite") if 0 < number(p) < current]
+    if older:
+        return max(older, key=number)
+    legacy = root / "index.sqlite"
+    return legacy if legacy.is_file() else None
+
+
+def readable_index(root: Path) -> Path | None:
+    """The index to search: this version's, or an older one while that is being built."""
+    current = index_path(root)
+    if current.is_file() and not index_outdated(root):
+        return current
+    return _older_index(root) or (current if current.is_file() else None)
 
 
 def _connect(root: Path, *, create: bool) -> sqlite3.Connection:
-    path = index_path(root)
-    if not create and not path.is_file():
-        raise FileNotFoundError(f"no search index at {path}; run `chat-exporter archive index`")
+    path = index_path(root) if create else readable_index(root)
+    if path is None:
+        raise FileNotFoundError(f"no search index in {root}; run `chat-exporter archive index`")
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
     if create:
@@ -114,9 +147,12 @@ def _set_meta(db: sqlite3.Connection, key: str, value: str) -> None:
 
 
 def index_outdated(root: Path) -> bool:
-    """Whether the index was last completed by a version that stored something else."""
+    """Whether this version's index is missing or was never completed."""
+    path = index_path(root)
+    if not path.is_file():
+        return True
     try:
-        with closing(_connect(root, create=False)) as db:
+        with closing(sqlite3.connect(path, timeout=10)) as db:
             return _meta(db, "index_version") != INDEX_VERSION
     except sqlite3.Error:  # damaged: the search itself reports that and reads live
         return False
@@ -133,13 +169,14 @@ def _texts(session: ChatSession, with_tools: bool) -> tuple[str, str]:
             prose.append(text)
         elif label.endswith("tool"):
             tools.append(text[:_TOOL_TEXT_LIMIT])
-    return "\n".join(prose), "\n".join(tools)
+    return _MESSAGE_BREAK.join(prose), _MESSAGE_BREAK.join(tools)
 
 
 def _drop_file(db: sqlite3.Connection, host: str, source: str, relpath: str) -> None:
     ids = [r[0] for r in db.execute(
         "SELECT id FROM sessions WHERE host = ? AND source = ? AND relpath = ?", (host, source, relpath))]
     db.executemany("DELETE FROM chat_fts WHERE rowid = ?", [(i,) for i in ids])
+    db.executemany("DELETE FROM actions WHERE session = ?", [(i,) for i in ids])
     db.execute("DELETE FROM sessions WHERE host = ? AND source = ? AND relpath = ?", (host, source, relpath))
     db.execute("DELETE FROM files WHERE host = ? AND source = ? AND relpath = ?", (host, source, relpath))
 
@@ -147,6 +184,7 @@ def _drop_file(db: sqlite3.Connection, host: str, source: str, relpath: str) -> 
 def _drop_source(db: sqlite3.Connection, host: str, source: str) -> None:
     ids = [r[0] for r in db.execute("SELECT id FROM sessions WHERE host = ? AND source = ?", (host, source))]
     db.executemany("DELETE FROM chat_fts WHERE rowid = ?", [(i,) for i in ids])
+    db.executemany("DELETE FROM actions WHERE session = ?", [(i,) for i in ids])
     db.execute("DELETE FROM sessions WHERE host = ? AND source = ?", (host, source))
     db.execute("DELETE FROM files WHERE host = ? AND source = ?", (host, source))
 
@@ -200,9 +238,9 @@ def _add_session(
         "INSERT OR IGNORE INTO sessions (host, source, provider, workspace, session_id, title,"
         " created_ms, last_activity_ms, turns, relpath, model_id, api_calls, input_tokens,"
         " output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ai_credits,"
-        " cost_usd, usage_json, is_subagent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " cost_usd, usage_json, is_subagent, cwd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (host, source, source, session.workspace, session_id, session.title, session.created_ms,
-         session.last_activity_ms, session.turn_count, relpath, *usage_vals, int(session.is_subagent)),
+         session.last_activity_ms, session.turn_count, relpath, *usage_vals, int(session.is_subagent), session.cwd),
     )
     if cursor.rowcount == 0:  # the same session twice in one file
         return
@@ -210,6 +248,11 @@ def _add_session(
         "INSERT INTO chat_fts (rowid, title, workspace, body, tools) VALUES (?,?,?,?,?)",
         (cursor.lastrowid, session.title, session.workspace, body, tools if with_tools else ""),
     )
+    db.executemany(
+        "INSERT INTO actions (session, kind, text, match, state, turn, exit_code, helper, detail)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        [(cursor.lastrowid, a.kind, a.text, match_key(a.text), a.state, a.turn, a.exit_code, a.helper, a.detail)
+         for a in session_actions(session)])
 
 
 def _bulk_signature(directory: Path) -> str:
@@ -243,6 +286,12 @@ def build_index(
     path = index_path(root)
     wanted_hosts, wanted_sources = set(hosts or ()), set(sources or ())
     stored = False
+    if not path.exists() and (older := _older_index(root)):
+        try:  # carry over whether tool output is indexed
+            with closing(sqlite3.connect(older, timeout=10)) as db:
+                stored = _meta(db, "with_tools") == "1"
+        except sqlite3.Error:
+            pass
     if path.exists():
         with closing(_connect(root, create=True)) as db:
             stored = _meta(db, "with_tools") == "1"
@@ -383,6 +432,7 @@ def index_info(root: Path) -> dict[str, object]:
         return {
             "built_at": _meta(db, "built_at"),
             "tool_output_indexed": _meta(db, "with_tools") == "1",
+            "actions_indexed": not index_outdated(root),
             "sessions": db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
         }
 
@@ -401,10 +451,13 @@ def search_index(
     sort_by: str = "relevance",
     include_subagents: bool = True,
     exclude: Iterable[tuple[str, str, str]] = (),
+    counted: Iterable[tuple[str, str, str]] = (),
+    actions: ActionFilter = ActionFilter(),
 ) -> dict[str, object]:
     """Search the index. Returns hit dicts plus how many sessions were searched and
     matched, and how many matches `include_subagents=False` left out. `exclude` names
-    (host, provider, session_id) rows to skip because a newer copy is at hand."""
+    (host, provider, session_id) rows to skip because a newer copy is at hand; `counted`
+    ones can still match but are left out of the number searched."""
     where, args = ["1=1"], []
     chosen = list(providers or ())
     if chosen:
@@ -422,21 +475,33 @@ def search_index(
     if until_ms is not None:
         where.append("s.created_ms <= ?")
         args.append(until_ms)
-    skip = list(exclude)
+    skip = {key: 0 for key in counted} | {key: 1 for key in exclude}
+    listed = ("NOT EXISTS (SELECT 1 FROM temp.skipped k WHERE k.host = s.host"
+              " AND k.provider = s.provider AND k.session_id = s.session_id")
     if skip:
-        where.append("NOT EXISTS (SELECT 1 FROM temp.skipped k WHERE k.host = s.host"
-                     " AND k.provider = s.provider AND k.session_id = s.session_id)")
+        where.append(f"{listed} AND k.hide)")
     with closing(_connect(root, create=False)) as db:
         if skip:  # a table, because one condition per session would hit SQLite's expression limit
-            db.execute("CREATE TEMP TABLE skipped (host TEXT, provider TEXT, session_id TEXT,"
+            db.execute("CREATE TEMP TABLE skipped (host TEXT, provider TEXT, session_id TEXT, hide INTEGER,"
                        " PRIMARY KEY (host, provider, session_id))")
-            db.executemany("INSERT OR IGNORE INTO skipped VALUES (?,?,?)", skip)
+            db.executemany("INSERT OR IGNORE INTO skipped VALUES (?,?,?,?)", [(*key, hide) for key, hide in skip.items()])
         flagged = any(row[1] == "is_subagent" for row in db.execute("PRAGMA table_info(sessions)"))
         everything = " AND ".join(where)
         if flagged and not include_subagents:
             where.append("COALESCE(s.is_subagent, 0) = 0")
         clause = " AND ".join(where)
-        searched = db.execute(f"SELECT COUNT(*) FROM sessions s WHERE {clause}", args).fetchone()[0]
+        uncounted = f" AND {listed})" if skip else ""
+        searched = db.execute(f"SELECT COUNT(*) FROM sessions s WHERE {clause}{uncounted}", args).fetchone()[0]
+        if actions.wanted:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'actions'").fetchone():
+                return {"results": [], "searched_sessions": 0, "matching_sessions": 0, "hidden_subagents": 0}
+            for kinds, text, state in actions.wanted:
+                condition = (" AND EXISTS (SELECT 1 FROM actions a WHERE a.session = s.id"
+                             f" AND a.kind IN ({','.join('?' * len(kinds))}) AND instr(a.match, ?) > 0"
+                             + (" AND a.state = ?" if state else "") + ")")
+                clause += condition
+                everything += condition
+                args += [*kinds, text] + ([state] if state else [])
         if terms:
             match = _match_expression(terms, include_tool_output)
             order = "s.created_ms DESC" if sort_by == "recent" else "score ASC, s.created_ms DESC"
@@ -458,22 +523,29 @@ def search_index(
             rows = db.execute(
                 f"SELECT s.*, 0 AS score, '' AS snip FROM sessions s WHERE {clause}"
                 " ORDER BY s.created_ms DESC LIMIT ?", [*args, limit]).fetchall()
-            matching = searched
+            matching = db.execute(f"SELECT COUNT(*) FROM sessions s WHERE {clause}", args).fetchone()[0]
             total = db.execute(f"SELECT COUNT(*) FROM sessions s WHERE {everything}", args).fetchone()[0]
+        did = {r["id"]: describe(actions.pick(_session_actions(db, r["id"]))) for r in rows} if actions.wanted else {}
     hits = [{
         "provider": r["provider"], "workspace": r["workspace"], "session_id": r["session_id"],
         "title": r["title"], "created_at": _iso(r["created_ms"]),
         "matched_in": "archive" if terms else "",
-        "snippet": " ".join((r["snip"] or "").split()),
+        "snippet": " ".join((r["snip"] or "").replace("\ue000", " ").split()),
         "score": round(-r["score"], 3) if terms else 0,
         "last_activity_at": _iso(r["last_activity_ms"]), "turns": r["turns"],
         "host": r["host"], "origin": "archive",
         "raw_path": f"{r['host']}/{r['source']}/{r['relpath']}",
         "created_ms": r["created_ms"],
         "is_subagent": bool(flagged and r["is_subagent"]),
+        **({"matched_actions": did[r["id"]]} if did else {}),
     } for r in rows]
     return {"results": hits, "searched_sessions": searched, "matching_sessions": matching,
             "hidden_subagents": total - matching}
+
+
+def _session_actions(db: sqlite3.Connection, session: int) -> list[Action]:
+    return [Action(r["kind"], r["text"], r["state"], r["turn"], r["exit_code"], r["helper"], r["detail"])
+            for r in db.execute("SELECT * FROM actions WHERE session = ? ORDER BY rowid", (session,))]
 
 
 def find_sessions(

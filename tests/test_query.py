@@ -49,6 +49,10 @@ class PhraseSearchTests(Workspace):
         self.ingest()
         archive_index.build_index(self.arch)
 
+    def test_a_phrase_does_not_run_from_one_message_into_the_next(self):
+        self.assertEqual(self.both('"now done"'), set())
+        self.assertEqual(self.both("now done"), {"together"})
+
     def both(self, query):
         terms = parse_query(query)
         indexed = {h["session_id"] for h in archive_index.search_index(self.arch, terms)["results"]}

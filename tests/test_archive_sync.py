@@ -135,7 +135,7 @@ class DefaultArchiveTests(SyncWorkspace):
     def test_a_damaged_index_falls_back_to_a_full_live_scan(self):
         make_claude(self.claude, "proj-a", "s1", "quartz question", "granite answer", days=0)
         self.search()
-        (self.default_root / archive.INDEX_NAME).write_bytes(b"this is not a database" * 100)
+        archive_index.index_path(self.default_root).write_bytes(b"this is not a database" * 100)
         live = [_live_item("s1", "Live one", "quartz")]
         with mock.patch.object(search, "iter_discover", return_value=live) as discover:
             result = search.search_history("quartz", sync=False)

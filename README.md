@@ -128,6 +128,8 @@ chat-exporter --root copilot-cli=<BACKUP_ROOT>/.copilot
 # without running a long-lived MCP process)
 chat-exporter search ledger rounding --provider claude --recent-days 14
 chat-exporter search '"release notes" draft' --since 2026-01-01 --until 2026-01-31
+chat-exporter search --edited-file src/parser.py
+chat-exporter search --command "git push" --command-failed
 chat-exporter read claude <SESSION_ID> --detail summary
 chat-exporter read claude <SESSION_ID> --detail standard --max-chars 12000
 chat-exporter usage --recent-days 30 --group-by provider
@@ -140,7 +142,7 @@ In addition to exporting files and managing the archive, `chat-exporter` provide
 three read-only CLI subcommands that wrap the same search, read, and usage
 analysis logic as the MCP server:
 
-- `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--limit`, `--sort-by relevance|recent`, `--include-tool-output`, `--include-subagents`, `--no-archive`, `--json`).
+- `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--limit`, `--sort-by relevance|recent`, `--edited-file`, `--command`, `--command-failed`, `--permission-refused`, `--include-tool-output`, `--include-subagents`, `--no-archive`, `--json`).
 - `chat-exporter read <PROVIDER> <SESSION_ID>`: print a bounded transcript (`--detail summary|outline|condensed|standard|full`, `--last-turns`, `--start-turn`, `--end-turn`, `--query`, `--max-chars`, `--page`, `--from-start`, `--host`, `--no-archive`, `--json`).
 - `chat-exporter usage`: summarize API calls, tokens, AI credits, USD spend, and subagent usage (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--session-id`, `--group-by session|model|provider|subagent|day`, `--limit`, `--root NAME=PATH`, `--no-archive`, `--json`).
 
@@ -184,8 +186,7 @@ to each turn.
 Depth varies by provider, since each stores a different amount. Copilot,
 Claude Code, Codex, and OpenCode all record tool output, per-turn timing, and
 token usage; shell exit codes come from Copilot, Codex, OpenCode, and failed
-commands in Claude Code. Copilot CLI and Desktop list changed files only once
-the client has closed the session, for the session as a whole. Claude Code contributes its subagent transcripts, joined back onto the call
+commands in Claude Code. Claude Code contributes its subagent transcripts, joined back onto the call
 that launched them. AGY stores the least, since its transcripts are decoded
 from an undocumented protobuf. Fields a format does not preserve are simply
 omitted.
@@ -244,10 +245,10 @@ session IDs; pass a result to `read_chat_session` for a bounded transcript.
 `read_chat_session` takes a `detail` level:
 
 - `summary`: a one-page account of the whole session: the first request, how it
-  ended, files changed, failed commands with their exit code and last line of
-  output, helper agents with their models and tokens, and cost. It covers what
+  ended, files edited with edit tools, failed commands with their exit code and last
+  line of output, refused permissions, helper agents with their models and tokens, and cost. It covers what
   Claude Code's helper agents did in their own transcripts too. Where an app does not
-  record something it says so, and files changed by a shell command are not detected.
+  record something it says so. A file changed by a shell command is not in the list.
 - `outline`: one line per turn with its number, time, the start of the prompt
   and of the final reply, and how many tool calls and subagents it had. A
   50-turn session fits in one call, so use it to find the turn you want.
@@ -287,6 +288,22 @@ forward. A single turn longer than a page is split at line boundaries across
 pages, each part marked, so `page` reaches all of it. Turn numbers are the same
 at every detail level (a background-task notification joins the turn before it). The result reports `truncated`, `page` and `pages`. Each
 `search_chat_history` result carries `last_activity_at`, `turns` and `is_subagent`.
+
+To find sessions by what they did, pass `edited_file` (part of the path of a file
+the session edited) or `command` (part of a shell command it ran), alone or with a query.
+`command_failed` counts only commands that failed, and `permission_refused` only
+commands and tool calls that were refused permission (known for Claude Code, Codex,
+Copilot CLI and Copilot Desktop). Case, slash direction and spacing
+are ignored. Each result then has `matched_actions`: up to five matches with the turn
+to read, and for a failure the exit code and last line of output. Work that Claude Code
+helper agents did is included under the helper's name. `edited_file` knows only edits
+made with edit tools, and none for `agy`. For a file changed by a shell command, search
+for its name with `command`.
+
+Passwords and keys in commands are masked as `[masked]` before they are indexed or
+shown here. That covers common option and variable names and well-known key formats, and it
+is best effort. The raw chats, their archived copies and what `read_chat_session` shows
+of a transcript are not masked.
 
 Sessions that another agent spawned (marked as such by Codex or OpenCode, or
 recognized by their opening prompt) are left out of searches, so that they do not
@@ -349,8 +366,8 @@ stores, a manifest of checksums, and a search index:
   archive.json                    format marker
   raw/<host>/<source>/...         raw files, laid out like the provider's own store
   manifest/<host>/<source>.json   sha256, size and mtime of every file copied in
-  index.sqlite                    derived full-text index; rebuildable from raw/
-  sync-<host>.json, sync.lock     per-host sync state and the writer lock
+  index-v<N>.sqlite               derived search index; rebuildable from raw/
+  sync-v<N>-<host>.json, sync.lock  per-host sync state and the writer lock
 ```
 
 `<source>` is a provider name, and its folder mirrors that provider's store root
@@ -372,7 +389,7 @@ are indexed like ingested ones.
 
 To move the archive, move the folder and point `CHAT_EXPORTER_ARCHIVE` at its
 new place. Only the default location is ever created on demand. A folder you
-configure that is not an archive (no `archive.json`, `raw/` or `index.sqlite`),
+configure that is not an archive (no `archive.json`, `raw/` or index),
 such as the empty mount point of a volume that is not mounted, is never written
 to: searches fall back to the live stores with status `unavailable`, and the
 write commands refuse it unless you pass `--init` to start a new archive there.
@@ -444,8 +461,11 @@ chat-exporter archive ingest [--dry-run] [--init]
 chat-exporter archive index [--rebuild] [--with-tools]
 ```
 
-An index built by an older version is read again from `raw/` by the next sync when
-an update changes what the index stores.
+When an update changes what the index stores, the next syncs build a new index from
+`raw/` beside the old one, and searches use the old one until the new one is complete. So
+an interrupted build loses nothing, and two versions of the tool can share an archive.
+Old index files (`index.sqlite`, or `index-v<N>.sqlite` with a lower number) are not
+removed. Delete them once nothing uses the older version.
 
 Every `archive` command takes `--archive PATH` to use another folder.
 

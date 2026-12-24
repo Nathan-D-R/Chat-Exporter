@@ -9,7 +9,7 @@ from unittest import mock
 from chat_exporter import search
 from chat_exporter.actions import session_actions
 from chat_exporter.parser import ChatRequest, ChatSession, ResponsePart
-from chat_exporter.providers import discover_claude, discover_copilot_cli, parse_claude
+from chat_exporter.providers import discover_claude, discover_copilot_cli, parse_claude, parse_codex
 from chat_exporter.renderer import render_session
 
 
@@ -56,6 +56,8 @@ def write_session(root: Path, sid: str = "s1") -> Path:
         _user("update the docs"),
         _call("h1", "Write", file_path="/work/demo/docs/guide.md"),
         _result("h1", "ok", filePath="/work/demo/docs/guide.md", type="create"),
+        _call("h3", "Edit", file_path="/work/demo/docs/plain.md"),
+        {k: v for k, v in _result("h3", "ok").items() if k != "toolUseResult"},
         _call("h2", "Bash", command="make docs"), _result("h2", "Exit code 1\nmissing theme", error=True),
     ]))
     helper.with_name("agent-h1.meta.json").write_text(json.dumps({"description": "Docs helper"}))
@@ -76,10 +78,11 @@ class ActionTests(unittest.TestCase):
                 ("command", "make test", "error", 3, 2, ""),
                 ("command", "make check", "ok", 3, None, ""),
                 ("file", "/work/demo/docs/guide.md", "ok", None, None, "Docs helper"),
+                ("file", "/work/demo/docs/plain.md", "ok", None, None, "Docs helper"),
                 ("command", "make docs", "error", None, 1, "Docs helper"),
             ])
 
-    def test_copilot_cli_files_come_from_the_shutdown_event(self):
+    def test_copilot_cli_edits_and_refusals(self):
         def store(name, *events):
             path = self.root / "session-state" / name / "events.jsonl"
             path.parent.mkdir(parents=True)
@@ -88,10 +91,53 @@ class ActionTests(unittest.TestCase):
                 {"type": "user.message", "data": {"content": "hello"}}, *events]))
 
         store("closed", {"type": "session.shutdown", "data": {"codeChanges": {"filesModified": ["/work/a.py"]}}})
-        store("open")
+        def call(call_id, name, arguments, ok=True):
+            return [{"type": "tool.execution_start", "data": {
+                        "toolCallId": call_id, "toolName": name, "arguments": arguments}},
+                    {"type": "tool.execution_complete", "data": {"toolCallId": call_id, "success": ok}}]
+
+        store("open",
+              *call("c1", "edit", {"path": "/work/b.py", "old_str": "a", "new_str": "b"}),
+              *call("c2", "create", {"path": "/work/failed.py", "file_text": ""}, ok=False),
+              *call("c3", "str_replace_editor", {"command": "view", "path": "/work/viewed.py"}),
+              *call("c4", "apply_patch", "*** Begin Patch\n*** Update File: src/c.py\n@@\n-a\n+b\n*** End Patch"),
+              {"type": "permission.completed", "data": {
+                  "toolCallId": "c5", "result": {"kind": "denied-interactively-by-user"}}},
+              *call("c5", "bash", {"command": "rm -r build"}, ok=False))
         found = {i.session.session_id: i.session for i in discover_copilot_cli(self.root)}
         self.assertEqual(found["closed"].edited_files, ["/work/a.py"])
-        self.assertIn("did not record which files changed", render_session(found["open"], detail="summary"))
+        self.assertEqual([(a.kind, a.text, a.state) for a in session_actions(found["open"])], [
+            ("file", "/work/b.py", "ok"), ("file", "src/c.py", "ok"), ("command", "rm -r build", "refused")])
+        self.assertIn("## Refused permissions (1)\n\n- turn 1: `rm -r build`",
+                      render_session(found["open"], detail="summary"))
+
+    def test_a_codex_call_that_runs_several_commands_keeps_them_all(self):
+        def ran(command, status="completed"):
+            return {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                "type": "CommandExecution", "command": command, "status": status}}}
+
+        path = self.root / "rollout-x.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in [
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                  "content": [{"type": "input_text", "text": "go"}]}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c", "name": "exec",
+                                                  "input": "run both"}},
+            ran("make one"), ran("make two", "failed"), ran("make three", "declined")]))
+        session = parse_codex(path)
+        self.assertEqual([(a.text, a.state) for a in session_actions(session)],
+                         [("make one", "ok"), ("make two", "error"), ("make three", "refused")])
+        self.assertEqual(session.total_tool_calls, 1)
+
+    def test_a_refused_claude_call_is_not_a_failure(self):
+        path = self.root / "demo" / "r.jsonl"
+        path.parent.mkdir()
+        no = "The user doesn't want to proceed with this tool use. The tool use was rejected."
+        path.write_text("\n".join(json.dumps(r) for r in [
+            _user("go"), _call("a", "Bash", command="make clean"), _result("a", no, error=True),
+            _call("b", "WebFetch", url="https://example.test"), _result("b", no, error=True)]))
+        found = session_actions(parse_claude(path))
+        self.assertEqual([(a.kind, a.state) for a in found], [("command", "refused"), ("tool", "refused")])
+        self.assertIn("example.test", found[1].text)
 
 
 class SummaryTests(unittest.TestCase):

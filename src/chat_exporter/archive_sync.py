@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from .archive import (
-    INDEX_NAME,
     INGEST_PROVIDERS,
     ArchiveBusy,
     Unit,
@@ -36,6 +35,8 @@ from .archive import (
     init_archive,
     is_archive,
     iter_units,
+    manifest_signatures,
+    nudge_older_version,
     read_sync_state,
     resolve_archive,
     write_sync_state,
@@ -92,13 +93,22 @@ class SyncResult:
         return data
 
 
-def _skip(state: dict, now: float, cooldown: float, host: str) -> bool:
+def _skip(root: Path, state: dict, now: float, cooldown: float, host: str) -> bool:
     """True when the last sync is recent enough to rely on. A partial run is never
-    skipped (it has more to do); an error is, so a broken archive is not retried on every call."""
+    skipped (it has more to do), nor is one after which another version
+    copied this host's files in; an error is, so a broken archive is not retried on every call."""
     if cooldown <= 0 or state.get("status") not in ("synced", "error") or state.get("host") != host:
         return False
     age = now - float(state.get("last_sync", 0) or 0)
-    return 0 <= age < cooldown
+    if not 0 <= age < cooldown:
+        return False
+    if state["status"] == "error":
+        return True
+
+    def own(signatures: dict) -> dict:
+        return {key: value for key, value in signatures.items() if key.startswith(f"{host}/")}
+
+    return own(state.get("manifests") or {}) == own(manifest_signatures(root))
 
 
 def _skipped(state: dict) -> SyncResult:
@@ -161,12 +171,12 @@ def sync_archive(
                 return SyncResult("unavailable", message=(
                     f"{root} is not an archive (is its volume mounted?); nothing was written there."))
             init_archive(root)
-        if not force and _skip(read_sync_state(root, host), stamp, cooldown, host):
+        if not force and _skip(root, read_sync_state(root, host), stamp, cooldown, host):
             return _skipped(read_sync_state(root, host))
         try:
             with archive_lock(root, wait=wait):
                 state = read_sync_state(root, host)
-                if not force and _skip(state, stamp, cooldown, host):  # another process just finished
+                if not force and _skip(root, state, stamp, cooldown, host):  # another process just finished
                     return _skipped(state)
                 result = _sync_locked(root, host, roots or {}, chosen, state, budget, started, stamp, progress)
         except ArchiveBusy:
@@ -195,13 +205,12 @@ def _sync_locked(
     say = progress or (lambda _msg: None)
     copy_deadline = started + budget * _COPY_SHARE if budget else None
     deadline = started + budget if budget else None
-    index_exists = (root / INDEX_NAME).is_file()
     # Set before any work, cleared only by a run that finishes: a crash between
     # copying and indexing leaves it set, and the next run indexes everything.
     write_sync_state(root, host, {**state, "status": "running", "complete": False, "index_pending": True})
 
     result = SyncResult("synced")
-    touched: list[str] = []
+    copied = False
     for provider in chosen:
         store_roots = [roots[provider]] if provider in roots else _archive.live_roots(provider)
         say(f"copying {provider}")
@@ -214,12 +223,11 @@ def _sync_locked(
         stop = (lambda: time.monotonic() > copy_deadline) if copy_deadline else None
         done = ingest_units(root, host, provider, units, stop=stop)
         result.remaining += len(units) - len(done)
-        changed = False
         for unit in done:
             for item in unit.files + unit.shared:
                 if item.status in ("copied", "updated"):
                     result.copied += 1
-                    changed = True
+                    copied = True
                 elif item.status == "unchanged":
                     result.unchanged += 1
                 elif item.transient:
@@ -228,17 +236,22 @@ def _sync_locked(
                     result.problems.append(f"{provider}/{item.rel}: {item.status} {item.detail}".strip())
                     if item is unit.files[0]:  # an old companion file does not affect what is searchable
                         result.unarchived += 1
-        if changed:
-            touched.append(provider)
+    if copied:
+        nudge_older_version(root, host)
 
-    # An index an older version built is read again in full, other hosts' sessions included.
-    everything = not index_exists or index_outdated(root)
-    pending = bool(state.get("index_pending", True)) or everything
-    if touched or pending:
-        sources = None if pending else touched
+    # A new index covers every host's sessions. After that only what was copied in since
+    # the last run is looked at, whoever copied it.
+    everything = index_outdated(root)
+    pending = bool(state.get("index_pending", True))
+    manifests = manifest_signatures(root)
+    known = state.get("manifests") or {}
+    changed = [key.split("/", 1) for key, signature in manifests.items() if known.get(key) != signature]
+    if everything or pending or changed:
+        hosts = {name for name, _ in changed} | ({host} if pending else set())
+        sources = None if everything or pending else {source for _, source in changed}
         say("indexing")
         report = build_index(
-            root, hosts=None if everything else [host], sources=sources, deadline=deadline, progress=progress)
+            root, hosts=None if everything else hosts, sources=sources, deadline=deadline, progress=progress)
         result.indexed = int(report["indexed"]) + int(report["empty"])
         result.problems += [str(e) for e in report["errors"]]
         index_stopped = bool(report["stopped"])
@@ -260,6 +273,7 @@ def _sync_locked(
     write_sync_state(root, host, {
         "format": 1, "host": host, "status": result.status, "complete": result.complete,
         "index_pending": unfinished, "last_sync": stamp, "message": result.message,
+        "manifests": known if unfinished else manifests,
         "copied": result.copied, "indexed": result.indexed, "problems": len(result.problems),
     })
     return result

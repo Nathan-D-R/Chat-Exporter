@@ -5,7 +5,7 @@ Layout of an archive root:
     archive.json                      format marker
     raw/<host>/<source>/...           raw copies, laid out like the provider's own store
     manifest/<host>/<source>.json     sha256, size and mtime of every file copied in
-    index.sqlite                      derived search index (see archive_index)
+    index-v<N>.sqlite                 derived search index, one per index version (see archive_index)
 
 `<source>` is a provider name. Its directory mirrors the provider's store root
 (`~/.claude/projects` for claude, `~/.codex/sessions` for codex, ...), so it can
@@ -48,7 +48,6 @@ ARCHIVE_ENV = "CHAT_EXPORTER_ARCHIVE"
 HOST_ENV = "CHAT_EXPORTER_HOST"
 FORMAT_VERSION = 1
 MARKER = "archive.json"
-INDEX_NAME = "index.sqlite"
 LOCK_NAME = "sync.lock"
 # CHAT_EXPORTER_ARCHIVE set to one of these (or --no-archive) turns the archive off.
 OFF_VALUES = frozenset({"off", "none", "no", "false", "0", "disabled", "disable"})
@@ -151,7 +150,7 @@ def is_archive(root: Path) -> bool:
     """True when `root` holds an archive. An empty folder is not one: a volume
     that is not mounted leaves just its mount point behind."""
     try:
-        return (root / MARKER).is_file() or (root / "raw").is_dir() or (root / INDEX_NAME).is_file()
+        return (root / MARKER).is_file() or (root / "raw").is_dir() or any(root.glob("index*.sqlite"))
     except OSError:
         return False
 
@@ -169,7 +168,9 @@ def archive_status(explicit: str | Path | None = None, *, disabled: bool = False
             message = ("The default archive has not been created yet. Results cover the live stores only; "
                        "run `chat-exporter archive sync` to build it.")
         return ArchiveStatus("unavailable", root, message, config.explicit)
-    if not (root / INDEX_NAME).is_file():
+    from .archive_index import readable_index  # it imports this module
+
+    if readable_index(root) is None:
         return ArchiveStatus(
             "no_index", root,
             "The archive has no search index yet; run `chat-exporter archive sync`. "
@@ -199,7 +200,7 @@ def require_archive(root: Path, *, init: bool = False, write: bool = True) -> No
         return
     if not init:
         raise ValueError(
-            f"{root} is not an archive (no {MARKER}, raw/ or {INDEX_NAME}). If its volume should "
+            f"{root} is not an archive (no {MARKER}, raw/ or index). If its volume should "
             "be mounted, mount it; to start a new archive here, pass --init."
         )
     if write:
@@ -302,7 +303,9 @@ def writer_lock(root: Path, *, wait: float = 60.0) -> Iterator[None]:
 
 
 def _state_path(root: Path, host: str) -> Path:
-    return root / f"sync-{check_segment(host, 'host')}.json"
+    from .archive_index import INDEX_VERSION  # it imports this module
+
+    return root / f"sync-v{INDEX_VERSION}-{check_segment(host, 'host')}.json"
 
 
 def read_sync_state(root: Path, host: str) -> dict:
@@ -313,6 +316,28 @@ def read_sync_state(root: Path, host: str) -> dict:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def manifest_signatures(root: Path) -> dict[str, list[int]]:
+    """Size and modification time of every manifest, keyed "<host>/<source>". A change
+    means something was copied in, by this version of the tool or another one."""
+    found = {}
+    for path in sorted((root / "manifest").glob("*/*.json")):
+        st = path.stat()
+        found[f"{path.parent.name}/{path.stem}"] = [st.st_size, st.st_mtime_ns]
+    return found
+
+
+def nudge_older_version(root: Path, host: str) -> None:
+    """Have a version from before indexes were kept per version look for new files. It
+    only does so after copying some itself, and would miss what this one copied."""
+    path = root / f"sync-{host}.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(state, dict) and not state.get("index_pending"):
+            _write_json(path, {**state, "status": "partial", "complete": False, "index_pending": True})
+    except (OSError, ValueError):
+        pass
 
 
 def write_sync_state(root: Path, host: str, state: dict) -> None:

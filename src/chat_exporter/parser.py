@@ -172,6 +172,7 @@ class ToolCall:
     arguments: str = ""          # JSON argument string
     output: str = ""
     is_error: bool = False
+    is_refused: bool = False     # permission was denied, so it never ran
     is_complete: bool = True
     # terminal-specific
     command: str = ""
@@ -203,10 +204,10 @@ class ToolCall:
 
 @dataclass
 class Action:
-    """One file a session changed or one shell command it ran."""
-    kind: str                  # 'file' or 'command'
-    text: str                  # the path, or the command line
-    state: str = "ok"          # 'ok', 'error' or 'incomplete'
+    """One file a session edited, shell command it ran, or other tool call that was refused."""
+    kind: str                  # 'file', 'command' or 'tool' (kept only when refused)
+    text: str                  # the path, the command line, or the tool and what it was given
+    state: str = "ok"          # 'ok', 'error', 'incomplete' or 'refused'
     turn: int | None = None    # as numbered by read_chat_session; None when unknown
     exit_code: int | None = None
     helper: str = ""           # who did it, when a helper agent did
@@ -257,6 +258,8 @@ class ChatRequest:
     agent_version: str = ""
     context_files: list[str] = field(default_factory=list)
     edited_files: list[str] = field(default_factory=list)
+    # Commands the log reports beyond the first that a single tool call ran.
+    extra_commands: list[ToolCall] = field(default_factory=list)
 
     @property
     def timestamp(self) -> datetime:

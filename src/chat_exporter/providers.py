@@ -137,6 +137,12 @@ def discover_copilot(config_root: Path | None = None) -> Iterable[DiscoveredSess
 _CLAUDE_EDIT_RESULTS = {"create", "update"}
 
 
+_PATCH_FILE_RE = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", re.MULTILINE)
+# How Claude Code answers a call that was refused permission.
+_CLAUDE_REFUSED = (
+    "The user doesn't want to proceed with this tool use", "Permission for this ", "Permission to use ",
+    "Claude requested permissions ",
+)
 # How a failed Bash result starts; the code is recorded nowhere else.
 _CLAUDE_EXIT_RE = re.compile(r"\s*(?:Error: )?Exit code (\d+)\b")
 
@@ -290,6 +296,9 @@ def _claude_tool_result(
     tool.output = _claude_result_text(block.get("content"))
     tool.is_error = bool(block.get("is_error"))
 
+    tool.is_refused = tool.is_error and tool.output.startswith(_CLAUDE_REFUSED)
+    if tool.name == "NotebookEdit" and not tool.is_error and isinstance(extra.get("notebook_path"), str):
+        request.edited_files.append(extra["notebook_path"])
     if tool.is_error and tool.command and (code := _CLAUDE_EXIT_RE.match(tool.output)):
         tool.exit_code = int(code.group(1))
 
@@ -307,6 +316,13 @@ def _claude_tool_result(
         extra.get("type") in _CLAUDE_EDIT_RESULTS or extra.get("structuredPatch")
     ):
         request.edited_files.append(file_path)
+    elif not extra and not tool.is_error and tool.name in ("Edit", "MultiEdit", "Write"):
+        try:  # no structured result on this record; the call itself names the file
+            named = _dict(json.loads(tool.arguments)).get("file_path")
+        except ValueError:
+            named = None
+        if isinstance(named, str):
+            request.edited_files.append(named)
 
     agent_id = extra.get("agentId")
     if isinstance(agent_id, str) and agent_id:
@@ -711,6 +727,7 @@ def _codex_command(tool: ToolCall, item: dict[str, Any], event: dict[str, Any]) 
     tool.is_complete = item.get("status") != "in_progress"
     if item.get("status") == "failed":
         tool.is_error = True
+    tool.is_refused = item.get("status") == "declined"
     output = item.get("aggregated_output") or item.get("stdout") or ""
     if isinstance(output, str) and output.strip():
         tool.output = output
@@ -766,10 +783,12 @@ def parse_codex(path: Path) -> ChatSession | None:
                         target = part.tool if part and part.tool else None
                     if target is None and last_tool is not None and not last_tool.command:
                         target = last_tool
-                    if target is not None:
-                        _codex_command(target, item, payload)
+                    if target is None or target.command:  # one call can run several commands
+                        target = ToolCall(name="exec")
+                        current.extra_commands.append(target)
+                    _codex_command(target, item, payload)
                     last_tool = None
-                elif item.get("type") == "FileChange":
+                elif item.get("type") == "FileChange" and item.get("status") not in ("failed", "declined"):
                     current.edited_files.extend(_codex_changed_paths(item.get("changes")))
             continue
         if row_type != "response_item":
@@ -1515,6 +1534,31 @@ def _copilot_cli_tool(data: dict[str, Any]) -> ToolCall:
     return tool
 
 
+def _patch_paths(patch: str) -> list[str]:
+    """The files an apply_patch text adds, updates, moves to or deletes."""
+    return [path.strip() for path in _PATCH_FILE_RE.findall(patch)]
+
+
+def _copilot_cli_edited(tool: ToolCall) -> list[str]:
+    """The files a completed edit call names."""
+    if tool.name == "apply_patch":
+        try:
+            patch = json.loads(tool.arguments)
+        except ValueError:
+            patch = tool.arguments
+        if isinstance(patch, dict):
+            patch = next((v for v in patch.values() if isinstance(v, str) and "*** " in v), "")
+        return _patch_paths(patch) if isinstance(patch, str) else []
+    if tool.name not in ("create", "edit", "str_replace_editor"):
+        return []
+    try:
+        arguments = _dict(json.loads(tool.arguments or "{}"))
+    except ValueError:
+        return []
+    path = arguments.get("path")
+    return [path] if isinstance(path, str) and path and arguments.get("command") != "view" else []
+
+
 def _whole(value: Any) -> int | None:
     """A count that the log may write as an int or a float (52102.0)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -1873,7 +1917,9 @@ def parse_copilot_cli(
     fallback_records: list[tuple[dict[str, Any], dict[str, Any], ChatRequest | None, int]] = []
     sqlite_turns: set[int] = set()
     # Changed files are listed when the client closes, once per time the session was open.
-    changed_files: list[str] | None = None
+    changed_files: list[str] = []
+    refused: set[str] = set()
+    owners: dict[str, ChatRequest] = {}  # call id -> the turn that made the call
 
     for event in _jsonl_records(path):
         kind = event.get("type")
@@ -1915,7 +1961,10 @@ def parse_copilot_cli(
         elif kind == "session.shutdown":
             listed = _dict(data.get("codeChanges")).get("filesModified")
             if isinstance(listed, list):
-                changed_files = (changed_files or []) + [p for p in listed if isinstance(p, str)]
+                changed_files += [p for p in listed if isinstance(p, str)]
+        elif kind == "permission.completed":
+            if str(_dict(data.get("result")).get("kind") or "").startswith("denied"):
+                refused.add(str(data.get("toolCallId") or ""))
         elif kind == "session.usage_record":
             usage_records.append((event, data, current, turn_index))
         elif kind == "model.model_call_success":
@@ -1957,6 +2006,7 @@ def parse_copilot_cli(
             current.response_parts.append(ResponsePart("tool_call", tool=tool))
             if tool.call_id:
                 tools[tool.call_id] = tool
+                owners[tool.call_id] = current
         elif kind == "tool.execution_complete":
             tool = tools.get(str(data.get("toolCallId") or ""))
             if tool is not None:
@@ -1964,6 +2014,8 @@ def parse_copilot_cli(
                 result = data.get("result")
                 tool.output = _text(_dict(result).get("content") if isinstance(result, dict) else result)
                 _copilot_cli_apply_failure(tool, data)
+                if not tool.is_error:
+                    owners[tool.call_id].edited_files += _copilot_cli_edited(tool)
         elif kind == "abort":
             current.error_code = "aborted"
             current.error_message = str(data.get("reason") or "aborted")
@@ -1974,6 +2026,8 @@ def parse_copilot_cli(
 
     if not requests:
         return None
+    for call_id in refused & tools.keys():
+        tools[call_id].is_refused = True
     usage_summary = _copilot_cli_build_usage(
         usage_records or fallback_records,
         subagent_meta,
@@ -1986,7 +2040,7 @@ def parse_copilot_cli(
         session_id, title or _title(requests, session_id), created_ms or requests[0].timestamp_ms,
         requests[0].model_id, requests, provider, workspace, str(path),
         agent_version=version, cwd=cwd, usage=usage_summary,
-        session_edited_files=changed_files or [], edited_files_recorded=changed_files is not None,
+        session_edited_files=changed_files,
     )
     return session
 

@@ -79,11 +79,19 @@ def _failures(actions: list[Action]) -> list[str]:
     for action in actions:
         if action.kind != "command" or action.state != "error":
             continue
-        where = f"helper {_clip(action.helper, 60)}" if action.helper else f"turn {action.turn}"
         code = f" (exit {action.exit_code})" if action.exit_code else ""
         why = f": {_clip(action.detail, 120)}" if action.detail and not action.detail.startswith("Exit code") else ""
-        rows.append(f"- {where}: `{_clip(action.text, _ROW_CHARS)}`{code}{why}")
+        rows.append(f"- {_where(action)}: `{_clip(action.text, _ROW_CHARS)}`{code}{why}")
     return rows
+
+
+def _refusals(actions: list[Action]) -> list[str]:
+    return [f"- {_where(action)}: `{_clip(action.text, _ROW_CHARS)}`"
+            for action in actions if action.state == "refused"]
+
+
+def _where(action: Action) -> str:
+    return f"helper {_clip(action.helper, 60)}" if action.helper else f"turn {action.turn}"
 
 
 def _helpers(session: ChatSession) -> list[str]:
@@ -126,16 +134,18 @@ def render_summary(session: ChatSession) -> str:
     lines += ["## First request", "", asked or "None recorded.", ""]
     lines += ["## How it ended", "", *_ending(session), ""]
 
-    commands = sum(action.kind == "command" for action in actions)
+    commands = sum(action.kind == "command" and action.state != "refused" for action in actions)
     other = sum(tool_state(tool) == "error" and not tool.command
                 for request in session.requests for tool in request.tool_calls)
     files = _files(actions)
-    lines += _section("Files changed", files, "None recorded." if session.edited_files_recorded
-                      else "This app did not record which files changed.")
-    if commands and (files or session.edited_files_recorded):
-        lines += ["Files changed by shell commands are not detected.", ""]
+    lines += _section("Files edited with edit tools", files, "None recorded." if session.edited_files_recorded
+                      else "This app does not record edited files.")
+    if commands:
+        lines += ["Shell commands can change files too, and those changes are not listed here.", ""]
     lines += _section("Failed commands", _failures(actions), f"None of {commands} recorded." if commands
                       else "No commands recorded.")
+    if refused := _refusals(actions):
+        lines += _section("Refused permissions", refused, "")
     if other:
         lines += [f"Other failed tool calls: {other}", ""]
     lines += _section("Helper agents", _helpers(session), "None recorded.")

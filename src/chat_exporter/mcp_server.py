@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 
+from chat_exporter.actions import ActionFilter
 from chat_exporter.query import date_range
 from chat_exporter.search import (
     DEFAULT_LIMIT,
@@ -19,7 +20,8 @@ mcp = FastMCP(
     instructions=(
         "Search the local history of AI coding chats captured by Copilot Chat, "
         "Copilot CLI, Claude Code, Codex, AGY, and OpenCode. Use search_chat_history "
-        "first with distinctive words from the user's question, then use "
+        "first with distinctive words from the user's question (or edited_file and "
+        "command to find sessions by what they did), then use "
         "read_chat_session to inspect a matching transcript, or use "
         "analyze_chat_usage to summarize token counts, AI credits, USD spend, "
         "and subagent usage across sessions. The tools never change the chat stores. "
@@ -67,6 +69,10 @@ def search_chat_history(
     include_subagents: bool = False,
     since: str | None = None,
     until: str | None = None,
+    edited_file: str | None = None,
+    command: str | None = None,
+    command_failed: bool = False,
+    permission_refused: bool = False,
 ) -> dict[str, Any]:
     """Search past local coding chats or browse recent sessions.
 
@@ -83,6 +89,17 @@ def search_chat_history(
     query to browse the most recent sessions; limit controls how many are
     returned. Set sort_by="recent" to order matching results by recency instead
     of relevance.
+
+    To search by what a session did, set edited_file (part of the path of a file it
+    edited) and/or command (part of a shell command it ran). command_failed=True
+    counts only commands that failed; permission_refused=True counts only commands
+    and tool calls that were refused permission; both work without command. These
+    combine with a query and the other filters. Each result then lists
+    matched_actions with the turn to read. Work by Claude Code helper agents is
+    included, with a helper name in place of the turn. edited_file knows edits made
+    with edit tools only: a file changed by a shell command is found by searching
+    for its name as command. Refusals are known for Claude Code, Codex, Copilot
+    CLI and Copilot Desktop. Recognizable passwords and keys show as [masked].
 
     Sessions spawned by another agent (is_subagent in a result) are left out by
     default so they do not crowd out the ones a person started;
@@ -116,6 +133,7 @@ def search_chat_history(
         include_subagents=include_subagents,
         since_ms=since_ms,
         until_ms=until_ms,
+        actions=ActionFilter(edited_file or "", command or "", command_failed, permission_refused),
     )
 
 
@@ -147,7 +165,7 @@ def read_chat_session(
     the live stores only.
 
     detail picks how much to show. "summary": a one-page account of the whole
-    session: what was asked, how it ended, files changed, failed commands,
+    session: what was asked, how it ended, files edited, failed commands,
     helper agents with their models, and cost. It says so where the app did not
     record something, and it takes no turn range, query or page. "outline": one line per turn with its number,
     time, the start of the prompt and of the final reply, and tool and subagent

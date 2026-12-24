@@ -9,6 +9,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from .actions import ActionFilter
 from .archive import (
     ARCHIVE_ENV,
     DEFAULT_RETAIN_DAYS,
@@ -39,6 +40,31 @@ def add_turn_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--end-turn", type=int, metavar="N", help="Last turn to read (inclusive)")
     parser.add_argument("--query", default="", metavar="WORDS",
                         help="Read only the turns that contain these words")
+
+
+def add_action_options(parser: argparse.ArgumentParser) -> None:
+    """Options that search by what a session did, shared by `search` and `archive search`."""
+    parser.add_argument("--edited-file", default="", metavar="TEXT",
+                        help="Only sessions that edited a file whose path contains this")
+    parser.add_argument("--command", dest="ran", default="", metavar="TEXT",
+                        help="Only sessions that ran a shell command containing this")
+    parser.add_argument("--command-failed", action="store_true",
+                        help="Count only commands that failed (alone: any failed command)")
+    parser.add_argument("--permission-refused", action="store_true",
+                        help="Count only commands and tool calls that were refused permission")
+
+
+def action_filter(args: argparse.Namespace) -> ActionFilter:
+    return ActionFilter(args.edited_file, args.ran, args.command_failed, args.permission_refused)
+
+
+def action_lines(hit: dict) -> list[str]:
+    lines = []
+    for action in hit.get("matched_actions") or ():
+        where = f"helper {action['helper']}" if "helper" in action else f"turn {action['turn'] or '?'}"
+        failed = {"error": " [failed]", "refused": " [refused]"}.get(str(action.get("state")), "")
+        lines.append(f"    {where}: {action['kind']} {' '.join(str(action['text']).split())}{failed}")
+    return lines
 
 
 def _read_options(p: argparse.ArgumentParser) -> None:
@@ -103,6 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-tool-output", action="store_true")
     p.add_argument("--include-subagents", action="store_true",
                    help="Include sessions spawned by another agent")
+    add_action_options(p)
     p.add_argument("--with-live", action="store_true", help="Also scan this machine's live stores")
     _read_options(p)
 
@@ -262,7 +289,7 @@ def _run_search(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
         host=args.host, archive=args.archive, include_archive=not args.no_archive,
         include_live=True if args.with_live else None, sync=not args.no_sync,
         since_ms=since_ms, until_ms=until_ms,
-        include_subagents=args.include_subagents,
+        include_subagents=args.include_subagents, actions=action_filter(args),
     )
     lines = []
     for hit in result["results"]:
@@ -271,6 +298,7 @@ def _run_search(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
         lines.append(f"    {hit['session_id']}  ({hit['workspace']}, {hit['turns']} turns)")
         if hit["snippet"]:
             lines.append(f"    {hit['snippet']}")
+        lines += action_lines(hit)
     lines.append(f"{result['matching_sessions']} matching of {result['searched_sessions']} session(s) searched.")
     if result["hidden_subagents"]:
         lines.append(f"{result['hidden_subagents']} subagent session(s) also match; --include-subagents lists them.")

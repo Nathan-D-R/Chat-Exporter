@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .archive import ARCHIVE_ENV
-from .archive_cli import add_turn_options
+from .archive_cli import action_filter, action_lines, add_action_options, add_turn_options
 from .providers import PROVIDERS, DiscoveredSession, discover
 from .query import date_range
 from .renderer import (
@@ -251,6 +251,7 @@ def _run_search_cmd(argv: list[str]) -> int:
     parser.add_argument("--include-tool-output", action="store_true")
     parser.add_argument("--include-subagents", action="store_true",
                         help="Include sessions spawned by another agent")
+    add_action_options(parser)
     parser.add_argument("--archive", metavar="PATH",
                         help=f"Archive root (default: ${ARCHIVE_ENV}, else the per-user data folder)")
     parser.add_argument("--no-archive", action="store_true",
@@ -275,6 +276,7 @@ def _run_search_cmd(argv: list[str]) -> int:
         include_subagents=args.include_subagents,
         since_ms=since_ms,
         until_ms=until_ms,
+        actions=action_filter(args),
     )
     if args.json:
         print(json.dumps(result, indent=2, default=str))
@@ -286,6 +288,7 @@ def _run_search_cmd(argv: list[str]) -> int:
         lines.append(f"    {hit['session_id']}  ({hit['workspace']}, {hit['turns']} turns)")
         if hit["snippet"]:
             lines.append(f"    {hit['snippet']}")
+        lines += action_lines(hit)
     lines.append(f"{result['matching_sessions']} matching of {result['searched_sessions']} session(s) searched.")
     if result["hidden_subagents"]:
         lines.append(f"{result['hidden_subagents']} subagent session(s) also match; --include-subagents lists them.")
