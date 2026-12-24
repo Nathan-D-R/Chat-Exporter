@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from .discovery import _vscode_config_roots, find_workspace_storage_dirs, get_workspace_name, list_chat_session_files
+from .discovery import _vscode_config_roots, find_workspace_storage_dirs, get_workspace_folder, get_workspace_name, list_chat_session_files
 from .io_util import open_shared_read
 from .parser import ChatSession, parse_session
 from .providers import (
@@ -120,6 +120,31 @@ def resolve_archive(explicit: str | Path | None = None, *, disabled: bool = Fals
     return ArchiveConfig(default_archive_root(), explicit=False)
 
 
+def _is_missing(path: Path) -> bool:
+    """True only when `path` is known not to exist, not when that cannot be told."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def unavailable_reason(root: Path) -> str:
+    """Why `root` cannot be used as an archive, for a message."""
+    try:
+        with os.scandir(root) as entries:
+            empty = next(entries, None) is None
+    except FileNotFoundError:
+        return "the folder does not exist, so its drive may not be connected or mounted"
+    except PermissionError:
+        return "permission to read the folder was denied"
+    except OSError as exc:
+        return f"the folder cannot be read ({exc.strerror or exc})"
+    return "the folder is empty, so its volume may not be mounted" if empty else "the folder holds no archive"
+
+
 def archive_path(explicit: str | Path | None = None) -> Path | None:
     """The archive root in force, or None when the archive is off."""
     return resolve_archive(explicit).root
@@ -162,8 +187,11 @@ def archive_status(explicit: str | Path | None = None, *, disabled: bool = False
         return ArchiveStatus("disabled", message="The archive is switched off; results cover the live stores only.")
     if not is_archive(root):
         if config.explicit:
-            message = ("The archive is configured but not available (is its volume mounted?). "
+            message = (f"The archive at {root} is not available: {unavailable_reason(root)}. "
                        "Results cover the live stores only; older chats may exist in the archive.")
+        elif not _is_missing(root):
+            message = (f"The default archive at {root} is not available: {unavailable_reason(root)}. "
+                       "Results cover the live stores only.")
         else:
             message = ("The default archive has not been created yet. Results cover the live stores only; "
                        "run `chat-exporter archive sync` to build it.")
@@ -200,8 +228,8 @@ def require_archive(root: Path, *, init: bool = False, write: bool = True) -> No
         return
     if not init:
         raise ValueError(
-            f"{root} is not an archive (no {MARKER}, raw/ or index). If its volume should "
-            "be mounted, mount it; to start a new archive here, pass --init."
+            f"{root} cannot be used as an archive: {unavailable_reason(root)}. "
+            "To start a new archive there, pass --init."
         )
     if write:
         init_archive(root)
@@ -521,6 +549,7 @@ class StoreParser:
             session = parse_session(path)
             if session:
                 session.workspace = get_workspace_name(path.parent.parent)
+                session.cwd = session.cwd or get_workspace_folder(path.parent.parent)
                 session.source_path = str(path)
             return session
         if provider in ("copilot-cli", "copilot-desktop"):
@@ -550,7 +579,7 @@ def load_manifest(root: Path, host: str, source: str) -> dict[str, dict]:
     path = manifest_path(root, host, source)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (FileNotFoundError, json.JSONDecodeError):  # one that cannot be read must not be replaced
         return {}
     files = data.get("files") if isinstance(data, dict) else None
     return files if isinstance(files, dict) else {}

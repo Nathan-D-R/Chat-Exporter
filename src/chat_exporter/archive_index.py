@@ -8,6 +8,7 @@ user and assistant prose (and, if asked, tool output).
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import closing
@@ -27,7 +28,7 @@ from .archive import (
 )
 from .parser import Action, ChatSession
 from .providers import PROVIDERS
-from .query import Phrase
+from .query import FolderFilter, Phrase
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -84,7 +85,7 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
 # next to the old one, which answers searches until the new one is complete, and two
 # versions that share an archive do not undo each other's work. An interrupted
 # build resumes where it stopped.
-INDEX_VERSION = "3"
+INDEX_VERSION = "4"
 _TOOL_TEXT_LIMIT = 2_000
 # A private-use character counts as a word, so a phrase cannot run from one message into the next.
 _MESSAGE_BREAK = "\n\ue000\n"
@@ -300,12 +301,13 @@ def build_index(
                 raise ValueError("a rebuild covers the whole archive; drop the host/source filters")
             path.unlink()
     report: dict[str, object] = {"indexed": 0, "unchanged": 0, "removed": 0, "empty": 0, "errors": [],
-                                 "unknown_sources": [], "stopped": False}
+                                 "unknown_sources": [], "stopped": False, "unreadable_folders": 0}
     with closing(_connect(root, create=True)) as db:
         if with_tools is None:
             with_tools = stored  # a rebuild keeps the previous choice
         _set_meta(db, "format", str(FORMAT_VERSION))
         _set_meta(db, "with_tools", "1" if with_tools else "0")
+        unread = set(json.loads(_meta(db, "unread") or "[]"))
         raw = root / "raw"
         host_dirs = sorted(p for p in raw.iterdir() if p.is_dir()) if raw.is_dir() else []
         for host_dir in host_dirs:
@@ -319,7 +321,12 @@ def build_index(
                     continue
                 if progress:
                     progress(f"indexing {host_dir.name}/{src_dir.name}")
+                errors = len(report["errors"])
                 _index_source(db, host_dir.name, src_dir, with_tools, report, deadline)
+                if not report["stopped"]:
+                    unread.discard(f"{host_dir.name}/{src_dir.name}")
+                if len(report["errors"]) > errors:  # the next sync tries this store again
+                    unread.add(f"{host_dir.name}/{src_dir.name}")
                 db.commit()
                 if report["stopped"]:
                     break
@@ -327,9 +334,33 @@ def build_index(
                 break
         if not (report["stopped"] or wanted_hosts or wanted_sources):
             _set_meta(db, "index_version", INDEX_VERSION)
+        _set_meta(db, "unread", json.dumps(sorted(unread)))
         _set_meta(db, "built_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
         db.commit()
     return report
+
+
+def unread_sources(root: Path) -> list[str]:
+    """The "<host>/<source>" stores of which something could not be read last time."""
+    if not index_path(root).is_file():  # connecting would create it
+        return []
+    try:
+        with closing(sqlite3.connect(index_path(root), timeout=10)) as db:
+            return json.loads(_meta(db, "unread") or "[]")
+    except (sqlite3.Error, ValueError):
+        return []
+
+
+def _unreadable_folders(src_dir: Path) -> dict[str, str]:
+    """Folders under a store that cannot be listed, relative to it, with the reason."""
+    found: dict[str, str] = {}
+
+    def note(exc: OSError) -> None:
+        found[Path(exc.filename).relative_to(src_dir).as_posix()] = exc.strerror or str(exc)
+
+    for _ in os.walk(src_dir, onerror=note):
+        pass
+    return found
 
 
 def _index_source(
@@ -406,7 +437,13 @@ def _index_source(
                 succeeded += 1
             except Exception as exc:
                 report["errors"].append(f"{host}/{source}/{relpath}: {exc}")
+    # What sits in a folder that cannot be listed is not gone: keep its rows and say so.
+    blocked = _unreadable_folders(src_dir)
+    report["unreadable_folders"] += len(blocked)
+    report["errors"] += [f"{host}/{source}/{folder}: {why}" for folder, why in blocked.items()]
     for relpath in set(known) - seen:
+        if any(folder == "." or relpath.startswith(f"{folder}/") for folder in blocked):
+            continue
         _drop_file(db, host, source, relpath)
         report["removed"] += 1
 
@@ -453,6 +490,7 @@ def search_index(
     exclude: Iterable[tuple[str, str, str]] = (),
     counted: Iterable[tuple[str, str, str]] = (),
     actions: ActionFilter = ActionFilter(),
+    folder: FolderFilter = FolderFilter(),
 ) -> dict[str, object]:
     """Search the index. Returns hit dicts plus how many sessions were searched and
     matched, and how many matches `include_subagents=False` left out. `exclude` names
@@ -485,6 +523,11 @@ def search_index(
             db.execute("CREATE TEMP TABLE skipped (host TEXT, provider TEXT, session_id TEXT, hide INTEGER,"
                        " PRIMARY KEY (host, provider, session_id))")
             db.executemany("INSERT OR IGNORE INTO skipped VALUES (?,?,?,?)", [(*key, hide) for key, hide in skip.items()])
+        if folder.active:
+            if not any(row[1] == "cwd" for row in db.execute("PRAGMA table_info(sessions)")):
+                return {"results": [], "searched_sessions": 0, "matching_sessions": 0, "hidden_subagents": 0}
+            db.create_function("in_folder", 1, folder.matches, deterministic=True)
+            where.append("in_folder(s.cwd)")
         flagged = any(row[1] == "is_subagent" for row in db.execute("PRAGMA table_info(sessions)"))
         everything = " AND ".join(where)
         if flagged and not include_subagents:
@@ -533,6 +576,7 @@ def search_index(
         "snippet": " ".join((r["snip"] or "").replace("\ue000", " ").split()),
         "score": round(-r["score"], 3) if terms else 0,
         "last_activity_at": _iso(r["last_activity_ms"]), "turns": r["turns"],
+        "folder": (r["cwd"] if "cwd" in r.keys() else "") or "",
         "host": r["host"], "origin": "archive",
         "raw_path": f"{r['host']}/{r['source']}/{r['relpath']}",
         "created_ms": r["created_ms"],

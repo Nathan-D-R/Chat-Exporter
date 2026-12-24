@@ -12,6 +12,7 @@ from unittest import mock
 
 from chat_exporter import archive, archive_cli, archive_index, search
 from chat_exporter.parser import ChatRequest, ChatSession, ResponsePart
+from chat_exporter.query import FolderFilter
 from chat_exporter.providers import DiscoveredSession
 
 DAY = 86400
@@ -130,7 +131,7 @@ class IngestTests(Workspace):
 
     def test_refuses_a_folder_that_is_not_an_archive(self):
         make_claude(self.claude, "proj-a", "s1", "q", "a")
-        with self.assertRaisesRegex(ValueError, "not an archive"):
+        with self.assertRaisesRegex(ValueError, "cannot be used as an archive"):
             archive.ingest(self.arch, "desk", ["claude"], self.roots)
         self.assertEqual(list(self.arch.iterdir()), [])
         (self.arch / "raw").mkdir()  # a staged archive has raw/ but no marker yet
@@ -371,6 +372,14 @@ class OtherStoreTests(Workspace):
         _age(path, days)
         return path
 
+    def test_a_vscode_session_is_found_by_its_workspace_folder(self):
+        live = Path(self._tmp.name) / "vscode-user"
+        self.make_copilot(live, "v1", "ledger in vscode")
+        archive.ingest(self.arch, "desk", ["copilot"], {"copilot": live}, init=True)
+        archive_index.build_index(self.arch)
+        found = archive_index.search_index(self.arch, [], folder=FolderFilter("/work"))["results"]
+        self.assertEqual([(h["session_id"], h["folder"]) for h in found], [("v1", "/work/vscodedemo")])
+
     def test_vscode_copilot_ingest_index_and_retain(self):
         live = Path(self._tmp.name) / "vscode-user"
         path = self.make_copilot(live, "cp1", "marmalade question")
@@ -482,7 +491,7 @@ class RetainTests(Workspace):
             archive.retain(self.arch, "desk", ["opencode"], init=True)
 
     def test_an_unmounted_archive_is_never_written_to(self):
-        with self.assertRaisesRegex(ValueError, "not an archive"):
+        with self.assertRaisesRegex(ValueError, "cannot be used as an archive"):
             archive.retain(self.arch, "desk", roots=self.roots, delete=True)
         self.assertTrue(self.old.exists())
         self.assertEqual(list(self.arch.iterdir()), [])

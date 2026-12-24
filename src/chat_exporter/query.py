@@ -9,6 +9,7 @@ punctuation between the words of a phrase, because the index does not store them
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 _WORD_RE = re.compile(r"\w+(?:[-']\w+)*", re.UNICODE)
@@ -57,6 +58,37 @@ def find(term: str, lowered: str) -> int:
         match = term.pattern.search(lowered)
         return match.start() if match else -1
     return lowered.find(term)
+
+
+def _folder_key(path: str) -> str:
+    """A folder path for comparing: forward slashes, none at the end, and case ignored
+    for Windows paths only."""
+    path = path.strip().replace("\\", "/")
+    path = path.rstrip("/") or path[:1]
+    return path.casefold() if re.match(r"[A-Za-z]:|//", path) else path
+
+
+@dataclass(frozen=True)
+class FolderFilter:
+    """Sessions that started in `path`, or in a folder below it unless `subfolders` is off."""
+    path: str = ""
+    subfolders: bool = True
+
+    def __post_init__(self) -> None:
+        if self.path.strip() and not re.match(r"/|[A-Za-z]:[\\/]|\\\\", self.path.strip()):
+            raise ValueError(f"folder must be an absolute path, got {self.path!r}")
+
+    @property
+    def active(self) -> bool:
+        return bool(self.path.strip())
+
+    def matches(self, cwd: str | None) -> bool:
+        if not self.active:
+            return True
+        if not cwd:  # the app did not record one
+            return False
+        wanted, found = _folder_key(self.path), _folder_key(cwd)
+        return found == wanted or (self.subfolders and found.startswith(wanted.rstrip("/") + "/"))
 
 
 def parse_bound(value: str | None, *, end: bool) -> int | None:

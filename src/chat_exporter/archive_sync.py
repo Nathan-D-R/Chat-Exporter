@@ -39,10 +39,11 @@ from .archive import (
     nudge_older_version,
     read_sync_state,
     resolve_archive,
+    unavailable_reason,
     write_sync_state,
 )
 from . import archive as _archive
-from .archive_index import build_index, index_outdated
+from .archive_index import build_index, index_outdated, unread_sources
 
 COOLDOWN_ENV = "CHAT_EXPORTER_SYNC_COOLDOWN"
 BUDGET_ENV = "CHAT_EXPORTER_SYNC_BUDGET"
@@ -169,7 +170,7 @@ def sync_archive(
         if not is_archive(root):
             if config.explicit and not init:
                 return SyncResult("unavailable", message=(
-                    f"{root} is not an archive (is its volume mounted?); nothing was written there."))
+                    f"{root} cannot be used as an archive: {unavailable_reason(root)}. Nothing was written there."))
             init_archive(root)
         if not force and _skip(root, read_sync_state(root, host), stamp, cooldown, host):
             return _skipped(read_sync_state(root, host))
@@ -246,6 +247,7 @@ def _sync_locked(
     manifests = manifest_signatures(root)
     known = state.get("manifests") or {}
     changed = [key.split("/", 1) for key, signature in manifests.items() if known.get(key) != signature]
+    changed += [key.split("/", 1) for key in unread_sources(root)]
     if everything or pending or changed:
         hosts = {name for name, _ in changed} | ({host} if pending else set())
         sources = None if everything or pending else {source for _, source in changed}
@@ -255,17 +257,22 @@ def _sync_locked(
         result.indexed = int(report["indexed"]) + int(report["empty"])
         result.problems += [str(e) for e in report["errors"]]
         index_stopped = bool(report["stopped"])
+        blocked = int(report["unreadable_folders"])
     else:
         index_stopped = False
+        blocked = 0
 
     unfinished = bool(result.remaining) or index_stopped
     # Files the archive cannot hold leave it incomplete too, so the live stores are scanned
     # as well; unlike an unfinished build that is not retried before the cooldown is over.
-    result.complete = not (unfinished or result.unarchived)
+    result.complete = not (unfinished or result.unarchived or blocked)
     result.status = "partial" if unfinished else "synced"
     if unfinished:
         result.message = ("The archive is still being built; results also scan the live stores until "
                           "it is complete. Run `chat-exporter archive sync` to finish it now.")
+    elif blocked:
+        result.message = (f"{blocked} folder(s) in the archive could not be read, so older chats may be "
+                          "missing; the live stores are scanned too. `chat-exporter archive sync` lists them.")
     elif result.unarchived:
         result.message = (f"{result.unarchived} session file(s) could not be archived (unreadable, or "
                           "rewritten instead of appended to), so the live stores are scanned too. "

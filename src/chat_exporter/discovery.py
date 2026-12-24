@@ -89,6 +89,16 @@ def _uri_to_display_name(uri: str) -> str:
         return uri
 
 
+def get_workspace_folder(ws_dir: Path) -> str:
+    """The folder a single-folder workspace was opened on, or '' when there is none."""
+    try:
+        parsed = urlparse(json.loads((ws_dir / "workspace.json").read_text(encoding="utf-8"))["folder"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    path = unquote(parsed.path)
+    return path[1:] if re.match(r"/[A-Za-z]:", path) else path
+
+
 def get_workspace_name(ws_dir: Path) -> str:
     """Read workspace.json and return a display name for the workspace."""
     ws_json = ws_dir / "workspace.json"

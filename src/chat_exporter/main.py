@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .archive import ARCHIVE_ENV
-from .archive_cli import action_filter, action_lines, add_action_options, add_turn_options
+from .archive_cli import action_filter, action_lines, add_action_options, add_folder_options, add_turn_options, folder_filter
 from .providers import PROVIDERS, DiscoveredSession, discover
 from .query import date_range
 from .renderer import (
@@ -251,6 +251,7 @@ def _run_search_cmd(argv: list[str]) -> int:
     parser.add_argument("--include-tool-output", action="store_true")
     parser.add_argument("--include-subagents", action="store_true",
                         help="Include sessions spawned by another agent")
+    add_folder_options(parser)
     add_action_options(parser)
     parser.add_argument("--archive", metavar="PATH",
                         help=f"Archive root (default: ${ARCHIVE_ENV}, else the per-user data folder)")
@@ -277,6 +278,7 @@ def _run_search_cmd(argv: list[str]) -> int:
         since_ms=since_ms,
         until_ms=until_ms,
         actions=action_filter(args),
+        folder=folder_filter(args),
     )
     if args.json:
         print(json.dumps(result, indent=2, default=str))

@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -28,7 +30,7 @@ from .archive import (
 from .archive_index import build_index, stats
 from .archive_sync import sync_archive
 from .providers import PROVIDERS
-from .query import date_range
+from .query import FolderFilter, date_range
 from .renderer import DETAIL_LEVELS
 from .search import DEFAULT_LIMIT, DEFAULT_MAX_CHARS, read_session, search_history
 
@@ -52,6 +54,24 @@ def add_action_options(parser: argparse.ArgumentParser) -> None:
                         help="Count only commands that failed (alone: any failed command)")
     parser.add_argument("--permission-refused", action="store_true",
                         help="Count only commands and tool calls that were refused permission")
+
+
+def add_folder_options(parser: argparse.ArgumentParser) -> None:
+    """Options that limit a search to a folder, shared by `search` and `archive search`."""
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument("--here", action="store_true",
+                       help="Only sessions that started in the current folder or below it")
+    where.add_argument("--folder", default="", metavar="PATH",
+                       help="Only sessions that started in this folder or below it")
+    parser.add_argument("--no-subfolders", action="store_true",
+                        help="With --here or --folder, leave out the folders below")
+
+
+def folder_filter(args: argparse.Namespace) -> FolderFilter:
+    path = os.getcwd() if args.here else args.folder
+    if path and not re.match(r"[A-Za-z]:[\\/]|\\\\", path):  # a Windows path may name another machine's folder
+        path = os.path.abspath(os.path.expanduser(path))
+    return FolderFilter(path, not args.no_subfolders)
 
 
 def action_filter(args: argparse.Namespace) -> ActionFilter:
@@ -129,6 +149,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-tool-output", action="store_true")
     p.add_argument("--include-subagents", action="store_true",
                    help="Include sessions spawned by another agent")
+    add_folder_options(p)
     add_action_options(p)
     p.add_argument("--with-live", action="store_true", help="Also scan this machine's live stores")
     _read_options(p)
@@ -290,6 +311,7 @@ def _run_search(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
         include_live=True if args.with_live else None, sync=not args.no_sync,
         since_ms=since_ms, until_ms=until_ms,
         include_subagents=args.include_subagents, actions=action_filter(args),
+        folder=folder_filter(args),
     )
     lines = []
     for hit in result["results"]:

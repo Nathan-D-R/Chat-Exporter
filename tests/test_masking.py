@@ -18,7 +18,7 @@ class MaskingTests(unittest.TestCase):
             f'curl -H "Authorization: {FAKE}" https://example.test',
             f"curl -u someone:{FAKE} https://example.test", f"git clone https://me:{FAKE}@example.test/r.git",
             f"sshpass -p {FAKE} ssh host", "echo " + "gh" + "p_" + FAKE, "echo " + "s" + "k-" + FAKE,
-            f"docker login -u a -p {FAKE} example.test", f"mysql -uroot -p{FAKE} db", f"curl -sSu admin:{FAKE} x",
+            f"docker login -u a -p {FAKE} example.test", f"docker login -u a -p{FAKE} x", f"mysql -uroot -p{FAKE} db", f"curl -sSu admin:{FAKE} x",
             f"DB_PASS={FAKE} ./run", f"MYSQL_PWD={FAKE} mysql", f"redis-cli -h x -a {FAKE} ping",
             f"curl -H 'Cookie: session={FAKE}' x", f"curl -H 'X-Auth-Key: {FAKE}' x", f"tool --pass {FAKE}",
             f"psql postgres://app:p@{FAKE}@db/x", f"cat > c.yml <<E\npassword: {FAKE}\nE",

@@ -27,7 +27,7 @@ from .archive_index import find_sessions, index_info, load_session, search_index
 from .archive_sync import SyncResult, sync_archive
 from .parser import ChatRequest, ChatSession
 from .prompts import display_prompt
-from .query import count, find, parse_query
+from .query import FolderFilter, count, find, parse_query
 from .providers import PROVIDERS, DiscoveredSession, iter_discover
 from .renderer import (
     DEFAULT_MAX_ASSISTANT_CHARS,
@@ -57,6 +57,7 @@ class SearchHit:
     snippet: str
     score: int
     last_activity_at: str | None = None
+    folder: str = ""
     turns: int = 0
     host: str = ""
     origin: str = "live"
@@ -189,6 +190,7 @@ def search_discovered(
     include_subagents: bool = True,
     actions: ActionFilter = ActionFilter(),
     matched: set[tuple[str, str]] | None = None,
+    folder: FolderFilter = FolderFilter(),
 ) -> dict[str, object]:
     """Search already discovered sessions without touching the source stores. The
     (provider, session id) of every match, hidden ones too, is added to `matched`."""
@@ -224,6 +226,8 @@ def search_discovered(
             continue
         if workspace and workspace.casefold() not in session.workspace.casefold():
             continue
+        if not folder.matches(session.cwd):
+            continue
         if cutoff_ms is not None and session.created_ms < cutoff_ms:
             continue
         if since_ms is not None and session.created_ms < since_ms:
@@ -254,6 +258,7 @@ def search_discovered(
                 snippet="",
                 score=0,
                 last_activity_at=_iso(session.last_activity_at),
+                folder=session.cwd,
                 turns=session.turn_count,
                 is_subagent=session.is_subagent,
                 matched_actions=did,
@@ -287,6 +292,7 @@ def search_discovered(
             snippet=_snippet(text, terms),
             score=score,
             last_activity_at=_iso(session.last_activity_at),
+                folder=session.cwd,
             turns=session.turn_count,
             is_subagent=session.is_subagent,
             matched_actions=did,
@@ -432,6 +438,7 @@ def search_history(
     until_ms: int | None = None,
     include_subagents: bool = False,
     actions: ActionFilter = ActionFilter(),
+    folder: FolderFilter = FolderFilter(),
 ) -> dict[str, object]:
     """Search the archive, falling back to the live stores.
 
@@ -445,7 +452,7 @@ def search_history(
     archived copies. Sessions spawned by another agent are left out unless
     `include_subagents`; `hidden_subagents` counts the matches that were. `actions`
     keeps only sessions that changed a file or ran a command, and each hit then lists
-    them as `matched_actions`. Every hit carries `host` and `origin` ("live"
+    them as `matched_actions`. `folder` keeps only sessions that started there. Every hit carries `host` and `origin` ("live"
     or "archive"); `archive` in the response says what happened to the archive."""
     selected = _validate_providers(providers)
     local = default_host()
@@ -473,6 +480,7 @@ def search_history(
             noted(chain(fresh, iter_discover(live_set) if live_set else ())), query, workspace=workspace, limit=limit,
             include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
             since_ms=since_ms, until_ms=until_ms, include_subagents=include_subagents, actions=actions,
+            folder=folder,
             matched=matched,
         )
     else:
@@ -490,7 +498,7 @@ def search_history(
         archived = _archive_hits(status, terms, providers, selected, workspace, host, limit,
                                  include_tool_output, recent_days, since_ms, until_ms, sort_by,
                                  local, live_hits, archive_info, response, include_subagents, scanned,
-                                 fresh_keys | {(local, *key) for key in matched}, actions)
+                                 fresh_keys | {(local, *key) for key in matched}, actions, folder)
     except sqlite3.Error as exc:  # a locked or damaged index must not hide the live results
         archived = []
         archive_info.update(status="error", note=f"The archive index could not be read ({exc}); "
@@ -500,6 +508,7 @@ def search_history(
                 iter_discover(set(selected)), query, workspace=workspace, limit=limit,
                 include_tool_output=include_tool_output, recent_days=recent_days, sort_by=sort_by,
                 since_ms=since_ms, until_ms=until_ms, include_subagents=include_subagents, actions=actions,
+            folder=folder,
             )
             live_hits = [{**hit, "host": local, "origin": "live"} for hit in response["results"]]
     _explain(archive_info, synced, complete, status)
@@ -526,7 +535,7 @@ def _explain(info: dict[str, object], synced: SyncResult | None, complete: bool,
 def _archive_hits(
     status, terms, providers, selected, workspace, host, limit, include_tool_output, recent_days,
     since_ms, until_ms, sort_by, local, live_hits, archive_info, response,
-    include_subagents, scanned, superseded, actions,
+    include_subagents, scanned, superseded, actions, folder,
 ) -> list[dict[str, object]]:
     archived: list[dict[str, object]] = []
     if status.ok:
@@ -538,6 +547,7 @@ def _archive_hits(
             host=host, limit=bounded * 2, include_tool_output=include_tool_output,
             since_ms=floor, until_ms=until_ms, sort_by="recent" if not terms else sort_by,
             include_subagents=include_subagents, exclude=superseded, counted=scanned, actions=actions,
+            folder=folder,
         )
         live_ids = {(h["provider"], h["session_id"]) for h in live_hits}
         for hit in found["results"]:
@@ -551,8 +561,8 @@ def _archive_hits(
         if include_tool_output and not info["tool_output_indexed"]:
             archive_info["note"] = ("The archive index was built without tool output, so tool output "
                                     "was not searched there; rebuild with `archive index --with-tools`.")
-        if actions.wanted and not info["actions_indexed"]:
-            archive_info["note"] = ("The archive index does not hold the files and commands of every session yet, "
+        if (actions.wanted or folder.active) and not info["actions_indexed"]:
+            archive_info["note"] = ("The archive index does not hold the folder, files and commands of every session yet, "
                                     "so archived matches may be missing; `archive sync` finishes it.")
         response["searched_sessions"] += found["searched_sessions"]
         response["matching_sessions"] += found["matching_sessions"]

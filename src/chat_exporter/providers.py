@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .actions import request_actions
-from .discovery import find_workspace_storage_dirs, get_workspace_name, list_chat_session_files
+from .discovery import find_workspace_storage_dirs, get_workspace_folder, get_workspace_name, list_chat_session_files
 from .io_util import iter_jsonl
 from .prompts import title_from_prompts
 from .parser import (
@@ -125,6 +125,7 @@ def discover_copilot(config_root: Path | None = None) -> Iterable[DiscoveredSess
             session = parse_session(path)
             if session:
                 session.workspace = workspace
+                session.cwd = session.cwd or get_workspace_folder(ws_dir)
                 session.source_path = str(path)
             yield DiscoveredSession("copilot", workspace, path, session)
 

@@ -612,7 +612,7 @@ class CliTests(SyncWorkspace):
         target = Path(self._tmp.name) / "wanted"
         code, _, err = run_cli("sync", "--archive", str(target))
         self.assertEqual(code, 1)
-        self.assertIn("not an archive", err)
+        self.assertIn("cannot be used as an archive", err)
         self.assertFalse(target.exists())
         self.assertEqual(run_cli("sync", "--archive", str(target), "--init")[0], 0)
         self.assertTrue(target.is_dir())
@@ -645,7 +645,7 @@ class CliTests(SyncWorkspace):
         code, _, err = run_cli("retain", "--archive", str(mount_point), "--root", f"claude={self.claude}",
                                "--provider", "claude", "--delete")
         self.assertEqual(code, 1)
-        self.assertIn("not an archive", err)
+        self.assertIn("cannot be used as an archive", err)
         self.assertEqual(list(mount_point.iterdir()), [])
         self.assertTrue((self.claude / "proj-a" / "old.jsonl").exists())
 

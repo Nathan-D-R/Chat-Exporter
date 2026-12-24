@@ -128,6 +128,7 @@ chat-exporter --root copilot-cli=<BACKUP_ROOT>/.copilot
 # without running a long-lived MCP process)
 chat-exporter search ledger rounding --provider claude --recent-days 14
 chat-exporter search '"release notes" draft' --since 2026-01-01 --until 2026-01-31
+chat-exporter search --here rounding
 chat-exporter search --edited-file src/parser.py
 chat-exporter search --command "git push" --command-failed
 chat-exporter read claude <SESSION_ID> --detail summary
@@ -142,7 +143,7 @@ In addition to exporting files and managing the archive, `chat-exporter` provide
 three read-only CLI subcommands that wrap the same search, read, and usage
 analysis logic as the MCP server:
 
-- `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--limit`, `--sort-by relevance|recent`, `--edited-file`, `--command`, `--command-failed`, `--permission-refused`, `--include-tool-output`, `--include-subagents`, `--no-archive`, `--json`).
+- `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--here`, `--folder`, `--no-subfolders`, `--host`, `--recent-days`, `--since`, `--until`, `--limit`, `--sort-by relevance|recent`, `--edited-file`, `--command`, `--command-failed`, `--permission-refused`, `--include-tool-output`, `--include-subagents`, `--no-archive`, `--json`).
 - `chat-exporter read <PROVIDER> <SESSION_ID>`: print a bounded transcript (`--detail summary|outline|condensed|standard|full`, `--last-turns`, `--start-turn`, `--end-turn`, `--query`, `--max-chars`, `--page`, `--from-start`, `--host`, `--no-archive`, `--json`).
 - `chat-exporter usage`: summarize API calls, tokens, AI credits, USD spend, and subagent usage (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--session-id`, `--group-by session|model|provider|subagent|day`, `--limit`, `--root NAME=PATH`, `--no-archive`, `--json`).
 
@@ -289,6 +290,13 @@ pages, each part marked, so `page` reaches all of it. Turn numbers are the same
 at every detail level (a background-task notification joins the turn before it). The result reports `truncated`, `page` and `pages`. Each
 `search_chat_history` result carries `last_activity_at`, `turns` and `is_subagent`.
 
+All folders are searched by default. `folder` (an absolute path) keeps only sessions that
+started in that folder or below it, and `include_subfolders=false` leaves out the ones
+below. On the command line, `--here` means the current folder and `--folder PATH` any
+other. What counts is the folder a session started in: one started at a workspace root
+does not match a project below it, even if it worked there. `agy` records no folder, so
+its sessions never match. Each result has the `folder` it started in.
+
 To find sessions by what they did, pass `edited_file` (part of the path of a file
 the session edited) or `command` (part of a shell command it ran), alone or with a query.
 `command_failed` counts only commands that failed, and `permission_refused` only
@@ -318,7 +326,7 @@ and the response has an `archive` entry with its `status`:
 |---|---|
 | `ok` | The archive was searched. |
 | `disabled` | It is switched off; only the live stores were scanned. |
-| `unavailable` | The configured folder is not an archive, for example an unmounted volume. It was not written to; the live stores were scanned and the response says so. |
+| `unavailable` | The configured folder is missing, empty, not readable, or not an archive; the response says which. It was not written to, and the live stores were scanned. |
 | `no_index` | Raw files but no index yet. Live stores were scanned. |
 | `error` | The index could not be read. Live stores were scanned. |
 

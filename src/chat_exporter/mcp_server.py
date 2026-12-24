@@ -5,7 +5,7 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 
 from chat_exporter.actions import ActionFilter
-from chat_exporter.query import date_range
+from chat_exporter.query import FolderFilter, date_range
 from chat_exporter.search import (
     DEFAULT_LIMIT,
     DEFAULT_MAX_CHARS,
@@ -73,6 +73,8 @@ def search_chat_history(
     command: str | None = None,
     command_failed: bool = False,
     permission_refused: bool = False,
+    folder: str | None = None,
+    include_subfolders: bool = True,
 ) -> dict[str, Any]:
     """Search past local coding chats or browse recent sessions.
 
@@ -89,6 +91,14 @@ def search_chat_history(
     query to browse the most recent sessions; limit controls how many are
     returned. Set sort_by="recent" to order matching results by recency instead
     of relevance.
+
+    All folders are searched by default. To search only one project, set folder to
+    its absolute path (your own working folder for "here"); this server cannot see
+    which folder you are in. It keeps sessions that started in that folder or below
+    it, or in that folder alone with include_subfolders=False. A session started
+    higher up, at a workspace root say, does not match even if it worked there, so
+    search without folder when that finds nothing. agy records no folder.
+    workspace is looser: part of the name of the folder a session started in.
 
     To search by what a session did, set edited_file (part of the path of a file it
     edited) and/or command (part of a shell command it ran). command_failed=True
@@ -134,6 +144,7 @@ def search_chat_history(
         since_ms=since_ms,
         until_ms=until_ms,
         actions=ActionFilter(edited_file or "", command or "", command_failed, permission_refused),
+        folder=FolderFilter(folder or "", include_subfolders),
     )
 
 

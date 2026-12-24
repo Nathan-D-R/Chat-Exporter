@@ -22,7 +22,8 @@ _URL_RE = re.compile(r"(://[^\s:/@\"']{0,200}:)([^\s/\"']{1,500})(?=@)")
 _LOGIN_RE = re.compile(r"(\bcurl\b[^\n|;]{0,500}?\s(?:-[A-Za-z]{0,10}u|--user)[ =]?[\"']?[^\s:\"']{1,100}:)([^\s\"']+)")
 _SSHPASS_RE = re.compile(rf"(\bsshpass\s+-p\s*)({_VALUE})")
 # Tools whose short option or attached value is a password.
-_LOGIN_P_RE = re.compile(rf"((?<![\w./-])login(?=\s)[^\n|;&]{{0,300}}?\s-p[ =])({_VALUE})")
+_LOGIN_P_RE = re.compile(rf"((?<![\w./-])login(?=\s)[^\n|;&]{{0,300}}?\s-p[ =]?"
+                         rf"(?!(?:rint0?|rintf|ath|rune|erm)\b))({_VALUE})")
 _MYSQL_P_RE = re.compile(rf"((?:(?<![\w./-])|(?<=bin/))(?:mysql|mariadb)[\w-]{{0,20}}(?=\s)[^\n|;&]{{0,300}}?\s-p"
                          rf"(?!(?:rint0?|rintf|ath|rune|erm)\b))({_VALUE})")
 _REDIS_A_RE = re.compile(rf"(\bredis-cli\b[^\n|;&]{{0,300}}?\s-a\s+)({_VALUE})")
