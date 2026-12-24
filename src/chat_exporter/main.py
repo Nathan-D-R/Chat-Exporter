@@ -12,6 +12,7 @@ from pathlib import Path
 from .archive import ARCHIVE_ENV
 from .archive_cli import add_turn_options
 from .providers import PROVIDERS, DiscoveredSession, discover
+from .query import date_range
 from .renderer import (
     DEFAULT_MAX_TOOL_OUTPUT,
     DETAIL_LEVELS,
@@ -240,6 +241,10 @@ def _run_search_cmd(argv: list[str]) -> int:
     parser.add_argument("-w", "--workspace")
     parser.add_argument("--host", help="Only sessions from this host")
     parser.add_argument("--recent-days", type=int, metavar="N")
+    parser.add_argument("--since", metavar="DATE",
+                        help="Sessions created on or after this ISO date or datetime (UTC)")
+    parser.add_argument("--until", metavar="DATE",
+                        help="Sessions created on or before this ISO date or datetime (UTC)")
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
     parser.add_argument("--sort-by", "--sort", dest="sort_by",
                         choices=("relevance", "recent"), default="relevance")
@@ -254,6 +259,7 @@ def _run_search_cmd(argv: list[str]) -> int:
                         help="Read the archive as it is without syncing first")
     parser.add_argument("--json", action="store_true", help="Print the result as JSON")
     args = parser.parse_args(argv)
+    since_ms, until_ms = date_range(args.since, args.until)
     result = search_history(
         " ".join(args.query),
         providers=args.provider or None,
@@ -267,6 +273,8 @@ def _run_search_cmd(argv: list[str]) -> int:
         include_archive=not args.no_archive,
         sync=not args.no_sync,
         include_subagents=args.include_subagents,
+        since_ms=since_ms,
+        until_ms=until_ms,
     )
     if args.json:
         print(json.dumps(result, indent=2, default=str))

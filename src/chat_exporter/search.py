@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -27,6 +26,7 @@ from .archive_index import find_sessions, index_info, load_session, search_index
 from .archive_sync import SyncResult, sync_archive
 from .parser import ChatRequest, ChatSession
 from .prompts import display_prompt
+from .query import count, find, parse_query
 from .providers import PROVIDERS, DiscoveredSession, iter_discover
 from .renderer import (
     DEFAULT_MAX_ASSISTANT_CHARS,
@@ -43,7 +43,6 @@ MAX_LIMIT = 50
 DEFAULT_MAX_CHARS = 20_000
 MAX_CHARS = 50_000
 MAX_ASSISTANT_CHARS = 12_000
-_TERM_RE = re.compile(r"\w+(?:[-']\w+)*", re.UNICODE)
 
 
 @dataclass(frozen=True)
@@ -65,10 +64,6 @@ class SearchHit:
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
-
-
-def _terms(query: str) -> list[str]:
-    return [term.casefold() for term in _TERM_RE.findall(query) if term.strip()]
 
 
 def _sections(session: ChatSession, include_tool_output: bool) -> list[tuple[str, str]]:
@@ -96,7 +91,7 @@ def _snippet(text: str, terms: list[str], limit: int = 360) -> str:
     if len(compact) <= limit:
         return compact
     lowered = compact.casefold()
-    positions = [lowered.find(term) for term in terms if lowered.find(term) >= 0]
+    positions = [at for term in terms if (at := find(term, lowered)) >= 0]
     center = min(positions) if positions else 0
     start = max(0, center - limit // 3)
     end = min(len(compact), start + limit)
@@ -114,14 +109,14 @@ def _score(session: ChatSession, sections: list[tuple[str, str]], terms: list[st
     best_matches = -1
     for index, (_, text) in enumerate(sections):
         lowered = text.casefold()
-        matches = sum(lowered.count(term) for term in terms)
+        matches = sum(count(term, lowered) for term in terms)
         if matches:
             score += matches
             if index < 2:
                 score += matches * 4
             if matches > best_matches:
                 best_index, best_matches = index, matches
-    score += sum(title.count(term) * 8 for term in terms)
+    score += sum(count(term, title) * 8 for term in terms)
     return score, best_index
 
 
@@ -130,13 +125,13 @@ def _matching_context(
 ) -> tuple[str, str]:
     matches = [
         (
-            sum(text.casefold().count(term) for term in terms),
-            {term for term in terms if term in text.casefold()},
+            sum(count(term, text.casefold()) for term in terms),
+            {term for term in terms if find(term, text.casefold()) >= 0},
             label,
             text,
         )
         for label, text in sections
-        if any(term in text.casefold() for term in terms)
+        if any(find(term, text.casefold()) >= 0 for term in terms)
     ]
     remaining = set(terms)
     selected: list[tuple[int, set[str], str, str]] = []
@@ -185,7 +180,7 @@ def search_discovered(
     include_subagents: bool = True,
 ) -> dict[str, object]:
     """Search already discovered sessions without touching the source stores."""
-    terms = _terms(query)
+    terms = parse_query(query)
     if not terms and query.strip():
         raise ValueError("query must contain at least one searchable word")
     if sort_by not in ("relevance", "recent"):
@@ -249,7 +244,7 @@ def search_discovered(
         remaining = set(terms)
         for _, section in sections:
             lowered = section.casefold()
-            remaining.difference_update(term for term in terms if term in lowered)
+            remaining.difference_update(term for term in terms if find(term, lowered) >= 0)
             if not remaining:
                 break
         if remaining:
@@ -415,7 +410,7 @@ def search_history(
     or "archive"); `archive` in the response says what happened to the archive."""
     selected = _validate_providers(providers)
     local = default_host()
-    terms = _terms(query)
+    terms = parse_query(query)
     if not terms and query.strip():
         raise ValueError("query must contain at least one searchable word")
     if sort_by not in ("relevance", "recent"):
@@ -551,7 +546,7 @@ class TurnSelection:
             raise ValueError("use either last_turns or start_turn/end_turn, not both")
         if self.start_turn is not None and self.end_turn is not None and self.start_turn > self.end_turn:
             raise ValueError("start_turn must not be after end_turn")
-        if self.query.strip() and not _terms(self.query):
+        if self.query.strip() and not parse_query(self.query):
             raise ValueError("query must contain at least one searchable word")
 
     @property
@@ -593,16 +588,17 @@ def _select_turns(session: ChatSession, selection: TurnSelection, level: str) ->
         first = max(1, total - selection.last_turns + 1)
     chosen = list(range(first, last + 1))
     scope = f"turns {first}-{last} of {total}"
-    terms = _terms(selection.query)
+    terms = parse_query(selection.query)
     if not terms:
         return chosen, total, f"Showing {scope}."
     texts = {number: _turn_text(groups[number - 1], level) for number in chosen}
-    matches = [n for n in chosen if all(term in texts[n] for term in terms)]
+    matches = [n for n in chosen if all(find(term, texts[n]) >= 0 for term in terms)]
     how = "matching"
     if not matches and len(terms) > 1:
-        matches = [n for n in chosen if any(term in texts[n] for term in terms)]
+        matches = [n for n in chosen if any(find(term, texts[n]) >= 0 for term in terms)]
         how = "matching some words of (no turn has them all)"
-    quoted = f'"{" ".join(selection.query.split())}"'
+    asked = " ".join(selection.query.split())
+    quoted = asked if '"' in asked else f'"{asked}"'
     if not matches:
         return [], total, f"No turn matches {quoted} in {scope}."
     return matches, total, f"Showing {len(matches)} turn(s) {how} {quoted} in {scope}."

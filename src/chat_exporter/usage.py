@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
@@ -13,6 +13,7 @@ from .archive import default_host
 from .archive_index import index_info, load_session, query_usage_rows
 from .parser import ChatSession, ModelUsage, SubagentUsage, _epoch_ms
 from .providers import iter_discover
+from .query import parse_bound
 from .search import (
     _bounded,
     _explain,
@@ -74,27 +75,6 @@ class _SessionUsageRecord:
         if not self.created_ms:
             return "unknown"
         return _epoch_ms(self.created_ms).strftime("%Y-%m-%d")
-
-
-def _parse_bound(value: str | None, *, end: bool) -> int | None:
-    if value is None or not value.strip():
-        return None
-    raw = value.strip()
-    if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
-        try:
-            dt = datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        except ValueError as exc:
-            raise ValueError(f"Invalid ISO date/datetime: {value!r}") from exc
-        if end:
-            dt = dt + timedelta(days=1) - timedelta(milliseconds=1)
-        return int(dt.timestamp() * 1000)
-    try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError(f"Invalid ISO date/datetime: {value!r}") from exc
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return int(dt.astimezone(timezone.utc).timestamp() * 1000)
 
 
 def _round_cost(value: float | None) -> float | None:
@@ -593,8 +573,8 @@ def analyze_sessions(
     if group_by not in GROUP_BY_VALUES:
         raise ValueError(f"group_by must be one of: {', '.join(GROUP_BY_VALUES)}")
     bounded_limit = _bounded(limit, DEFAULT_USAGE_LIMIT, MAX_USAGE_LIMIT)
-    since_ms = _parse_bound(since, end=False)
-    until_ms = _parse_bound(until, end=True)
+    since_ms = parse_bound(since, end=False)
+    until_ms = parse_bound(until, end=True)
     recent_ms = _recent_cutoff(recent_days)
     floor_ms = max((v for v in (since_ms, recent_ms) if v is not None), default=None)
     if floor_ms is not None and until_ms is not None and floor_ms > until_ms:
@@ -651,8 +631,8 @@ def analyze_usage(
     if group_by not in GROUP_BY_VALUES:
         raise ValueError(f"group_by must be one of: {', '.join(GROUP_BY_VALUES)}")
     bounded_limit = _bounded(limit, DEFAULT_USAGE_LIMIT, MAX_USAGE_LIMIT)
-    since_ms = _parse_bound(since, end=False)
-    until_ms = _parse_bound(until, end=True)
+    since_ms = parse_bound(since, end=False)
+    until_ms = parse_bound(until, end=True)
     recent_ms = _recent_cutoff(recent_days)
     floor_ms = max((v for v in (since_ms, recent_ms) if v is not None), default=None)
     if floor_ms is not None and until_ms is not None and floor_ms > until_ms:

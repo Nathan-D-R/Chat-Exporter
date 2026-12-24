@@ -126,7 +126,8 @@ chat-exporter --root copilot-cli=<BACKUP_ROOT>/.copilot
 
 # One-shot CLI subcommands (same archive-first behavior as the MCP server,
 # without running a long-lived MCP process)
-chat-exporter search "ledger rounding" --provider claude --recent-days 14
+chat-exporter search ledger rounding --provider claude --recent-days 14
+chat-exporter search '"release notes" draft' --since 2026-01-01 --until 2026-01-31
 chat-exporter read claude <SESSION_ID> --detail standard --max-chars 12000
 chat-exporter usage --recent-days 30 --group-by provider
 chat-exporter usage --provider copilot-cli --group-by subagent --json
@@ -138,7 +139,7 @@ In addition to exporting files and managing the archive, `chat-exporter` provide
 three read-only CLI subcommands that wrap the same search, read, and usage
 analysis logic as the MCP server:
 
-- `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--limit`, `--sort-by relevance|recent`, `--include-tool-output`, `--include-subagents`, `--no-archive`, `--json`).
+- `chat-exporter search [QUERY]`: search past chats or browse recent sessions (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--limit`, `--sort-by relevance|recent`, `--include-tool-output`, `--include-subagents`, `--no-archive`, `--json`).
 - `chat-exporter read <PROVIDER> <SESSION_ID>`: print a bounded transcript (`--detail outline|condensed|standard|full`, `--last-turns`, `--start-turn`, `--end-turn`, `--query`, `--max-chars`, `--page`, `--from-start`, `--host`, `--no-archive`, `--json`).
 - `chat-exporter usage`: summarize API calls, tokens, AI credits, USD spend, and subagent usage (`--provider`, `-w/--workspace`, `--host`, `--recent-days`, `--since`, `--until`, `--session-id`, `--group-by session|model|provider|subagent|day`, `--limit`, `--root NAME=PATH`, `--no-archive`, `--json`).
 
@@ -312,8 +313,11 @@ still live is not listed twice.
 
 The server searches all supported providers by default. Restrict a search with
 provider names (`copilot`, `copilot-cli`, `copilot-desktop`, `claude`, `codex`,
-`agy`, or `opencode`) or a workspace substring. Use `recent_days` to restrict results to
-sessions created in the last N days. Omit the query to browse the most recent
+`agy`, or `opencode`) or a workspace substring. Every word of a query must appear, in
+any order. Words in double quotes must appear whole, side by side and in that order;
+punctuation and spacing between them are ignored, so `"release notes"` also finds
+`release_notes`. Use `recent_days` to restrict results to sessions created in the last N
+days, or `since` / `until` (ISO date or datetime, UTC, inclusive) for a range of creation dates. Omit the query to browse the most recent
 sessions, with `limit` controlling how many are returned; use `sort_by="recent"`
 to order a matching query by recency instead of relevance.
 
@@ -413,7 +417,7 @@ look for newer files, and parses only those. Real histories differ in size, whic
 # new archive at a configured folder.
 chat-exporter archive sync
 
-# Search; all words must appear, a word matches as a prefix. --with-live also
+# Search; all words must appear, a word matches as a prefix, a quoted phrase exactly. --with-live also
 # scans the live stores; --no-sync reads the archive as it is; --no-archive
 # scans the live stores only.
 chat-exporter archive search ledger rounding --provider codex --since 2026-01-01

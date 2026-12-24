@@ -7,7 +7,6 @@ import contextlib
 import json
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .archive import (
@@ -28,6 +27,7 @@ from .archive import (
 from .archive_index import build_index, stats
 from .archive_sync import sync_archive
 from .providers import PROVIDERS
+from .query import date_range
 from .renderer import DETAIL_LEVELS
 from .search import DEFAULT_LIMIT, DEFAULT_MAX_CHARS, read_session, search_history
 
@@ -97,8 +97,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", help="Only sessions from this host")
     p.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
     p.add_argument("--recent-days", type=int, metavar="N")
-    p.add_argument("--since", metavar="YYYY-MM-DD", help="Sessions created on or after this date (UTC)")
-    p.add_argument("--until", metavar="YYYY-MM-DD", help="Sessions created on or before this date (UTC)")
+    p.add_argument("--since", metavar="DATE", help="Sessions created on or after this ISO date or datetime (UTC)")
+    p.add_argument("--until", metavar="DATE", help="Sessions created on or before this ISO date or datetime (UTC)")
     p.add_argument("--sort", choices=("relevance", "recent"), default="relevance")
     p.add_argument("--include-tool-output", action="store_true")
     p.add_argument("--include-subagents", action="store_true",
@@ -155,16 +155,6 @@ def _writable_root(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     asked for with --init, or the default location."""
     config = _config(parser, args)
     return config.root, bool(args.init or not config.explicit)
-
-
-def _date_ms(parser: argparse.ArgumentParser, value: str | None, *, end: bool) -> int | None:
-    if not value:
-        return None
-    try:
-        day = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    except ValueError:
-        parser.error(f"expected YYYY-MM-DD, got {value!r}")
-    return int((day + timedelta(days=1)).timestamp() * 1000) - 1 if end else int(day.timestamp() * 1000)
 
 
 def _emit(args: argparse.Namespace, data: object, text: str) -> None:
@@ -265,12 +255,13 @@ def _run_index(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
 
 
 def _run_search(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    since_ms, until_ms = date_range(args.since, args.until)
     result = search_history(
         " ".join(args.query), providers=args.provider or None, workspace=args.workspace, limit=args.limit,
         include_tool_output=args.include_tool_output, recent_days=args.recent_days, sort_by=args.sort,
         host=args.host, archive=args.archive, include_archive=not args.no_archive,
         include_live=True if args.with_live else None, sync=not args.no_sync,
-        since_ms=_date_ms(parser, args.since, end=False), until_ms=_date_ms(parser, args.until, end=True),
+        since_ms=since_ms, until_ms=until_ms,
         include_subagents=args.include_subagents,
     )
     lines = []

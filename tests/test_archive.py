@@ -172,7 +172,7 @@ class IndexSearchTests(Workspace):
         self.ingest(host="laptop")
 
     def search(self, query, **kwargs):
-        terms = search._terms(query)
+        terms = search.parse_query(query)
         return archive_index.search_index(self.arch, terms, **kwargs)
 
     def test_index_search_filters_and_prefix(self):

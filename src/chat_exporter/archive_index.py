@@ -27,6 +27,7 @@ from .archive import (
 )
 from .parser import ChatSession
 from .providers import PROVIDERS
+from .query import Phrase
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -370,8 +371,10 @@ def _iso(ms: int | None) -> str | None:
 
 
 def _match_expression(terms: list[str], include_tool_output: bool) -> str:
-    # Every term must appear (any column); a trailing * lets a term match as a prefix.
-    phrase = " ".join('"' + term.replace('"', '""') + '"*' for term in terms)
+    # Every term must appear (any column); a trailing * lets a word match as a prefix.
+    # A quoted phrase has none: its words match whole, side by side.
+    phrase = " ".join('"' + term.replace('"', '""') + ('"' if isinstance(term, Phrase) else '"*')
+                      for term in terms)
     return phrase if include_tool_output else f"{_PROSE_COLUMNS} : ({phrase})"
 
 

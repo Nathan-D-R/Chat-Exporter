@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 
+from chat_exporter.query import date_range
 from chat_exporter.search import (
     DEFAULT_LIMIT,
     DEFAULT_MAX_CHARS,
@@ -43,8 +44,8 @@ mcp = FastMCP(
         "(from_end=True); read earlier parts with page=1, 2, ... To pick up an "
         "old session, search, then read it with the defaults. "
         "Filter by providers or workspace when the query is broad. To browse "
-        "recent chats, omit the query and set limit; use recent_days to bound "
-        "the age. Do not treat an empty result as proof that no older conversation "
+        "recent chats, omit the query and set limit; use recent_days, or since and "
+        "until, to bound the age. Do not treat an empty result as proof that no older conversation "
         "exists because a client may store history in an unavailable or custom "
         "location."
     ),
@@ -63,15 +64,21 @@ def search_chat_history(
     host: str | None = None,
     include_archive: bool = True,
     include_subagents: bool = False,
+    since: str | None = None,
+    until: str | None = None,
 ) -> dict[str, Any]:
     """Search past local coding chats or browse recent sessions.
 
+    Every word of the query must appear. Put double quotes around words that must
+    appear together, whole and in that order: "release notes" draft.
     Provider names are copilot, copilot-cli, copilot-desktop, agy, claude,
     codex, and opencode.
     Omit providers to search all supported stores. Set include_tool_output=True
     when command results are part of the question; it is false by default so a
     search does not match its own MCP request or other tool-call noise.
-    Set recent_days to search only sessions created in the last N days. Omit
+    Set recent_days to search only sessions created in the last N days, or since
+    and/or until (ISO date or datetime, UTC, inclusive) for a range of creation
+    dates. Omit
     query to browse the most recent sessions; limit controls how many are
     returned. Set sort_by="recent" to order matching results by recency instead
     of relevance.
@@ -94,6 +101,7 @@ def search_chat_history(
     altogether. Relevance results
     alternate between live and archive hits when both are searched.
     """
+    since_ms, until_ms = date_range(since, until)
     return search_history(
         query,
         providers=providers,
@@ -105,6 +113,8 @@ def search_chat_history(
         host=host,
         include_archive=include_archive,
         include_subagents=include_subagents,
+        since_ms=since_ms,
+        until_ms=until_ms,
     )
 
 
