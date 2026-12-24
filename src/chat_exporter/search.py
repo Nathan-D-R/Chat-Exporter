@@ -32,6 +32,7 @@ from .renderer import (
     DEFAULT_MAX_ASSISTANT_CHARS,
     _collapse_blank_lines,
     _is_subagent,
+    _note_field,
     group_turns,
     render_session_parts,
     resolve_detail,
@@ -563,8 +564,10 @@ def _turn_text(group: list[ChatRequest], level: str) -> str:
     wrappers, replies and subagent reports, plus the tool calls when `level` shows them."""
     pieces: list[str] = []
     for request in group:
-        # A notification's own text, not its one-line form, which cuts a long result.
-        prompt = request.user_text if request.is_notification else display_prompt(request.user_text)
+        if request.is_notification:  # its fields in full; the one-line form cuts a long result
+            prompt = "\n".join(_note_field(request.user_text, tag) for tag in ("status", "summary", "result"))
+        else:
+            prompt = display_prompt(request.user_text)
         pieces += [prompt, request.assistant_text]
         for tool in request.tool_calls:
             if tool.subagent:

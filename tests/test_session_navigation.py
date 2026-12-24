@@ -325,6 +325,7 @@ class TurnSelectionTests(unittest.TestCase):
         note.is_notification = True
         session = _chat(_turn(1, "go", "started"), note, _turn(3, "bye", "bye"))
         self.assertEqual(_read(session, query="zircon")["selected_turns"], [1])
+        self.assertEqual(_read(session, query="notification")["selected_turns"], [])  # only a tag name
 
     def test_repeat_pointers_only_name_shown_turns(self):
         same = "This paragraph is long enough to be replaced by a pointer when repeated."
